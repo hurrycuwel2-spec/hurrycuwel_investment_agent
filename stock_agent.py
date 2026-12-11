@@ -2,6 +2,7 @@ import os
 import smtplib
 from email.mime.text import MIMEText
 from email.utils import formatdate
+from datetime import datetime, timezone, timedelta
 import math
 import pandas as pd
 import yfinance as yf
@@ -16,16 +17,28 @@ RR_RATIO = 2.0                  # 目標リスクリワード比（損切り幅 
 ATR_MULTIPLIER = 1.5            # 損切り幅の目安（ATR14 × 倍率）
 MAX_CANDIDATES = 3              # 通知する最大銘柄数
 
-# 監視銘柄リスト（例：東証プライムの主要銘柄。必要に応じて追加・変更）
+# 監視銘柄リスト（単元株でもリスク管理枠に収まりやすい大型・主力株中心に20社）
 WATCHLIST = [
-    {"code": "7203.T", "name": "トヨタ自動車"},
-    {"code": "6758.T", "name": "ソニーグループ"},
+    {"code": "9432.T", "name": "日本電信電話（NTT）"},
+    {"code": "9433.T", "name": "KDDI"},
+    {"code": "9434.T", "name": "ソフトバンク"},
     {"code": "8306.T", "name": "三菱UFJフィナンシャル・グループ"},
-    {"code": "9984.T", "name": "ソフトバンクグループ"},
-    {"code": "6857.T", "name": "アドバンテスト"},
-    {"code": "8035.T", "name": "東京エレクトロン"},
-    {"code": "4063.T", "name": "信越化学工業"},
-    {"code": "9432.T", "name": "日本電信電話"},
+    {"code": "8316.T", "name": "三井住友フィナンシャルグループ"},
+    {"code": "8411.T", "name": "みずほフィナンシャルグループ"},
+    {"code": "7203.T", "name": "トヨタ自動車"},
+    {"code": "7267.T", "name": "本田技研工業"},
+    {"code": "6758.T", "name": "ソニーグループ"},
+    {"code": "6501.T", "name": "日立製作所"},
+    {"code": "6702.T", "name": "富士通"},
+    {"code": "7011.T", "name": "三菱重工業"},
+    {"code": "7012.T", "name": "川崎重工業"},
+    {"code": "8058.T", "name": "三菱商事"},
+    {"code": "8001.T", "name": "伊藤忠商事"},
+    {"code": "8031.T", "name": "三井物産"},
+    {"code": "4502.T", "name": "武田薬品工業"},
+    {"code": "4503.T", "name": "アステラス製薬"},
+    {"code": "2914.T", "name": "日本たばこ産業（JT）"},
+    {"code": "5401.T", "name": "日本製鉄"},
 ]
 
 
@@ -50,32 +63,60 @@ def calc_atr14(df: pd.DataFrame) -> float | None:
     return float(atr)
 
 
-def build_candidate_data() -> list[dict]:
-    """株価・ATRを取得し、100株単位のIFDOCO計算用データを生成する"""
+def calc_rsi14(close: pd.Series) -> float | None:
+    """直近14日間のRSIを計算する"""
+    if close is None or len(close) < 15:
+        return None
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(window=14).mean()
+    loss = (-delta.clip(upper=0)).rolling(window=14).mean()
+    last_loss = loss.iloc[-1]
+    if pd.isna(last_loss) or last_loss == 0:
+        return 100.0
+    rs = gain.iloc[-1] / last_loss
+    rsi = 100 - (100 / (1 + rs))
+    return round(float(rsi), 1)
+
+
+def build_candidate_data() -> tuple[list[dict], list[str]]:
+    """株価・各種テクニカル指標を取得し、IFDOCO計算用データと除外ログを生成する"""
     candidates = []
+    skipped_logs = []
 
     for item in WATCHLIST:
         ticker = item["code"]
         name = item["name"]
         try:
-            df = yf.download(ticker, period="3mo", interval="1d", progress=False, auto_adjust=False)
-            if df is None or df.empty or len(df) < 26:
+            df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=False)
+            if df is None or df.empty or len(df) < 76:
+                skipped_logs.append(f"{name}: データ不足")
                 continue
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
 
             close_series = df["Close"].dropna()
             vol_series = df["Volume"].dropna()
-            if len(close_series) < 26 or len(vol_series) < 5:
+            if len(close_series) < 76 or len(vol_series) < 6:
+                skipped_logs.append(f"{name}: 指標計算用の期間不足")
                 continue
 
             latest_close = round(float(close_series.iloc[-1]), 1)
+            prev_close = round(float(close_series.iloc[-2]), 1)
+            close_5d_ago = round(float(close_series.iloc[-6]), 1)
+
+            ma5 = round(float(close_series.rolling(5).mean().iloc[-1]), 1)
             ma25 = round(float(close_series.rolling(25).mean().iloc[-1]), 1)
+            ma75 = round(float(close_series.rolling(75).mean().iloc[-1]), 1)
+
             vol_latest = int(vol_series.iloc[-1])
             vol_avg5 = float(vol_series.rolling(5).mean().iloc[-1])
+            vol_ratio_5d = round(vol_latest / vol_avg5, 2) if vol_avg5 > 0 else 0.0
+
             atr14 = calc_atr14(df)
+            rsi14 = calc_rsi14(close_series)
 
             if atr14 is None or latest_close <= 0:
+                skipped_logs.append(f"{name}: ATR計算不可")
                 continue
 
             # エントリー基準と損切り・利確の試算（Python側で厳密計算）
@@ -95,6 +136,8 @@ def build_candidate_data() -> list[dict]:
                 shares = math.floor((MAX_POSITION_AMOUNT / entry_price) / 100) * 100
 
             if shares < 100:
+                min_100_risk = actual_risk_per_share * 100
+                skipped_logs.append(f"{name}: 100株あたりの想定損失({min_100_risk:,}円)が上限({MAX_RISK_PER_TRADE:,}円)超過")
                 continue
 
             reward_per_share = round(actual_risk_per_share * RR_RATIO)
@@ -102,60 +145,99 @@ def build_candidate_data() -> list[dict]:
             est_loss = shares * actual_risk_per_share
             est_profit = shares * reward_per_share
 
+            change_1d_pct = round(((latest_close - prev_close) / prev_close) * 100, 2)
+            change_5d_pct = round(((latest_close - close_5d_ago) / close_5d_ago) * 100, 2)
+            dev_ma25_pct = round(((latest_close - ma25) / ma25) * 100, 2)
+
+            # トレンド状態のラベル化
+            if latest_close > ma5 > ma25 > ma75:
+                trend_status = "強い上昇トレンド（パーフェクトオーダー）"
+            elif latest_close > ma25 and ma25 > ma75:
+                trend_status = "上昇基調（25日線・75日線の上）"
+            elif latest_close > ma25:
+                trend_status = "短期反発（25日線上抜け）"
+            else:
+                trend_status = "調整・25日線下推移"
+
             candidates.append({
                 "code": ticker,
                 "name": name,
                 "close": latest_close,
+                "change_1d_pct": change_1d_pct,
+                "change_5d_pct": change_5d_pct,
+                "ma5": ma5,
                 "ma25": ma25,
-                "above_ma25": latest_close >= ma25,
+                "ma75": ma75,
+                "dev_ma25_pct": dev_ma25_pct,
+                "trend_status": trend_status,
+                "rsi14": rsi14,
                 "vol_latest": vol_latest,
-                "vol_ratio_5d": round(vol_latest / vol_avg5, 2) if vol_avg5 > 0 else 0.0,
+                "vol_ratio_5d": vol_ratio_5d,
                 "atr14": round(atr14, 1),
+                "atr_pct": round((atr14 / latest_close) * 100, 2),
                 "entry_price": entry_price,
                 "stop_price": stop_price,
                 "take_profit_price": take_profit_price,
                 "shares": shares,
+                "position_amount": shares * entry_price,
                 "est_loss": est_loss,
                 "est_profit": est_profit,
             })
         except Exception as e:
-            print(f"[WARN] {ticker} の取得でエラー: {e}")
+            skipped_logs.append(f"{name}: 取得エラー({e})")
 
-    return candidates
+    return candidates, skipped_logs
 
 
-def analyze_with_gemini(candidates: list[dict]) -> str:
-    """計算済みデータをもとにGeminiで候補を絞り込み、通知文面を作成する"""
+def analyze_with_gemini(candidates: list[dict], skipped_logs: list[str]) -> str:
+    """計算済みデータをもとにGeminiで候補を絞り込み、判断材料付きの通知文面を作成する"""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("環境変数 GEMINI_API_KEY が設定されていません。")
 
     client = genai.Client(api_key=api_key)
+    jst = timezone(timedelta(hours=9))
+    today_str = datetime.now(jst).strftime("%Y/%m/%d")
 
     prompt = f"""
-あなたは日本株スイングトレード向けの「注文設計・通知整形アシスタント」です。
-以下のPython計算済み候補データから、テクニカル・出来高バランスが良いものを最大{MAX_CANDIDATES}銘柄選び、
-スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
+あなたは日本株スイングトレード向けの「定量分析・注文設計アシスタント」です。
+以下のPython計算済みデータ（全{len(WATCHLIST)}銘柄中、資金管理枠内に収まった{len(candidates)}銘柄）から、
+トレンド・RSI・出来高のバランスが良いものを最大{MAX_CANDIDATES}銘柄選び、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
 
 【厳守ルール】
-1. 数値（株価・株数・利確・損切り・想定損益）は提供データの値をそのまま使い、勝手に計算し直さないこと。
-2. 該当候補が0件の場合は「本日は条件に合致する候補なし（見送り）」と出力すること。
-3. 決算発表直前の可能性がある銘柄については、発注前に各自で決算日を確認するよう注意書きを入れること。
-4. 投資助言ではなく、事前定義ルールに基づく機械的スクリーニング案であることを明記すること。
+1. 数値（株価・株数・利確・損切り・想定損益・各指標値）は提供データの値をそのまま使い、勝手に再計算・改変しないこと。
+2. 各銘柄について、どの指標（移動平均線・RSI・出来高比・ATR・騰落率）を根拠に選んだのか、また懸念点（高値掴みリスクや25日線割れ等）がある場合はそれも明記すること。
+3. 候補が0件の場合は「本日は資金管理・テクニカル条件に合致する候補なし（見送り）」と出力すること。
+4. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE:,}円・投資上限{MAX_POSITION_AMOUNT:,}円・RR比1:{RR_RATIO}）に基づく機械的スクリーニング結果であることを末尾に明記すること。
 
-【候補データ】
+【資金管理枠内の候補データ】
 {candidates}
 
-【出力フォーマット】
-件名案：[日付] 日本株 IFDOCO注文候補（最大{MAX_CANDIDATES}件）
+【資金管理枠外などで除外された銘柄ログ】
+{skipped_logs}
 
-■ 候補X：[銘柄名]（[コード]）
-・現在値 / 25日線：[終値]円 / [25日線]円（出来高比：[出来高比]倍）
-・推奨株数：[株数]株（必要資金目安：[金額]円）
+【出力フォーマット】
+対象日：{today_str}（監視{len(WATCHLIST)}銘柄 → 枠内対象{len(candidates)}銘柄 → 抽出最大{MAX_CANDIDATES}銘柄）
+
+■ 候補X：[銘柄名]（[code]）
+【IFDOCO注文値】
+・推奨株数：[shares]株（必要資金：[position_amount]円）
 ① 新規買い（指値）：[entry_price]円
 ② 利確売り（指値）：[take_profit_price]円（想定利益：+[est_profit]円）
 ③ 損切り売り（逆指値）：[stop_price]円以下で成行（想定損失：-[est_loss]円）
-・メモ：[簡潔なコメント]
+
+【判断材料（テクニカル・ボラティリティ指標）】
+・トレンド判定：[trend_status]
+・移動平均線：5日線 [ma5]円 / 25日線 [ma25]円（乖離率 [dev_ma25_pct]%） / 75日線 [ma75]円
+・騰落率・RSI：前日比 [change_1d_pct]% / 5日比 [change_5d_pct]% / RSI(14日) [rsi14]
+・出来高・値動き幅：出来高5日平均比 [vol_ratio_5d]倍 / ATR(14日) [atr14]円（株価の[atr_pct]%）
+・選定理由と注意点：[指標に基づいた具体的な解説を2〜3行で]
+---
+（※候補2、候補3があれば同様に出力）
+
+【本日のスクリーニング総括】
+・選ばれた理由・見送り銘柄の傾向を2行程度で要約
+・注意点：発注前に直近5営業日以内の決算発表予定や悪材料ニュースがないか必ず確認してください。
 """
 
     response = client.models.generate_content(
@@ -186,11 +268,11 @@ def send_gmail(subject: str, body: str) -> None:
 
 
 def main():
-    candidates = build_candidate_data()
-    report = analyze_with_gemini(candidates)
+    candidates, skipped_logs = build_candidate_data()
+    report = analyze_with_gemini(candidates, skipped_logs)
     print("=== 生成された通知内容 ===")
     print(report)
-    send_gmail(subject="【AI株通知】本日のIFDOCO注文候補", body=report)
+    send_gmail(subject="【AI株通知】本日のIFDOCO注文候補（判断材料付き）", body=report)
     print("=== メール送信完了 ===")
 
 
