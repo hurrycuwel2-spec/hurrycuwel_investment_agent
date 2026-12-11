@@ -1,5 +1,8 @@
 import os
+import sys
 import csv
+import time
+import argparse
 import smtplib
 from email.mime.text import MIMEText
 from email.utils import formatdate
@@ -10,16 +13,19 @@ import yfinance as yf
 from google import genai
 
 # ==========================================
-# 1. 資金・リスク管理ルール（必要に応じて変更）
+# 1. 資金・リスク管理ルール（円ベース統一）
 # ==========================================
-MAX_RISK_PER_TRADE = 10000      # 1トレードあたりの最大許容損失額（円）
-MAX_POSITION_AMOUNT = 300000    # 1銘柄あたりの最大投資上限額（円）
-RR_RATIO = 2.0                  # 目標リスクリワード比（損切り幅 : 利確幅 = 1 : 2.0）
-ATR_MULTIPLIER = 1.5            # 損切り幅の目安（ATR14 × 倍率）
-MAX_CANDIDATES = 3              # 通知する最大銘柄数
+MAX_RISK_PER_TRADE_JPY = 10000      # 1トレードあたりの最大許容損失額（円）
+MAX_POSITION_AMOUNT_JPY = 300000    # 1銘柄あたりの最大投資上限額（円）
+RR_RATIO = 2.0                      # 目標リスクリワード比（損切り幅 : 利確幅 = 1 : 2.0）
+ATR_MULTIPLIER = 1.5                # 損切り幅の目安（ATR14 × 倍率）
+MAX_CANDIDATES = 3                  # 1回の通知で抽出する最大銘柄数
 HISTORY_CSV = "trade_history.csv"
 
-WATCHLIST = [
+# ==========================================
+# 2. 監視リスト（国内30銘柄 ＋ 米国20銘柄 = 計50銘柄）
+# ==========================================
+WATCHLIST_JP = [
     {"code": "9432.T", "name": "日本電信電話（NTT）"},
     {"code": "9433.T", "name": "KDDI"},
     {"code": "9434.T", "name": "ソフトバンク"},
@@ -40,7 +46,55 @@ WATCHLIST = [
     {"code": "4503.T", "name": "アステラス製薬"},
     {"code": "2914.T", "name": "日本たばこ産業（JT）"},
     {"code": "5401.T", "name": "日本製鉄"},
+    {"code": "6098.T", "name": "リクルートホールディングス"},
+    {"code": "6861.T", "name": "キーエンス"},
+    {"code": "6367.T", "name": "ダイキン工業"},
+    {"code": "4661.T", "name": "オリエンタルランド"},
+    {"code": "7974.T", "name": "任天堂"},
+    {"code": "9983.T", "name": "ファーストリテイリング"},
+    {"code": "4063.T", "name": "信越化学工業"},
+    {"code": "8035.T", "name": "東京エレクトロン"},
+    {"code": "6857.T", "name": "アドバンテスト"},
+    {"code": "1812.T", "name": "鹿島建設"},
 ]
+
+WATCHLIST_US = [
+    {"code": "NVDA", "name": "NVIDIA"},
+    {"code": "AAPL", "name": "Apple"},
+    {"code": "MSFT", "name": "Microsoft"},
+    {"code": "AMZN", "name": "Amazon.com"},
+    {"code": "GOOGL", "name": "Alphabet (Class A)"},
+    {"code": "META", "name": "Meta Platforms"},
+    {"code": "TSLA", "name": "Tesla"},
+    {"code": "AVGO", "name": "Broadcom"},
+    {"code": "PLTR", "name": "Palantir Technologies"},
+    {"code": "AMD", "name": "Advanced Micro Devices"},
+    {"code": "COST", "name": "Costco Wholesale"},
+    {"code": "NFLX", "name": "Netflix"},
+    {"code": "CRM", "name": "Salesforce"},
+    {"code": "JPM", "name": "JPMorgan Chase"},
+    {"code": "V", "name": "Visa"},
+    {"code": "UNH", "name": "UnitedHealth Group"},
+    {"code": "LLY", "name": "Eli Lilly"},
+    {"code": "GE", "name": "GE Aerospace"},
+    {"code": "CAT", "name": "Caterpillar"},
+    {"code": "QQQ", "name": "Invesco QQQ Trust (ETF)"},
+]
+
+
+def get_usdjpy_rate() -> float:
+    """最新のUSD/JPYレートを取得する（失敗時はフォールバック値150.0）"""
+    try:
+        fx = yf.download("USDJPY=X", period="5d", interval="1d", progress=False, auto_adjust=False)
+        if fx is not None and not fx.empty:
+            if isinstance(fx.columns, pd.MultiIndex):
+                fx.columns = fx.columns.get_level_values(0)
+            rate = float(fx["Close"].dropna().iloc[-1])
+            if 80.0 < rate < 250.0:
+                return round(rate, 2)
+    except Exception as e:
+        print(f"[WARN] 為替レート取得失敗のため150.0円を使用します: {e}")
+    return 150.0
 
 
 def calc_atr14(df: pd.DataFrame) -> float | None:
@@ -74,11 +128,16 @@ def calc_rsi14(close: pd.Series) -> float | None:
     return round(float(100 - (100 / (1 + rs))), 1)
 
 
-def build_candidate_data() -> tuple[list[dict], list[str]]:
+def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[str]]:
+    watchlist = WATCHLIST_JP if market == "JP" else WATCHLIST_US
+    is_jp = (market == "JP")
+    unit_shares = 100 if is_jp else 1
+    effective_fx = 1.0 if is_jp else fx_rate
+
     candidates = []
     skipped_logs = []
 
-    for item in WATCHLIST:
+    for item in watchlist:
         ticker = item["code"]
         name = item["name"]
         try:
@@ -94,13 +153,14 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
             if len(close_series) < 76 or len(vol_series) < 6:
                 continue
 
-            latest_close = round(float(close_series.iloc[-1]), 1)
-            prev_close = round(float(close_series.iloc[-2]), 1)
-            close_5d_ago = round(float(close_series.iloc[-6]), 1)
+            decimals = 1 if is_jp else 2
+            latest_close = round(float(close_series.iloc[-1]), decimals)
+            prev_close = round(float(close_series.iloc[-2]), decimals)
+            close_5d_ago = round(float(close_series.iloc[-6]), decimals)
 
-            ma5 = round(float(close_series.rolling(5).mean().iloc[-1]), 1)
-            ma25 = round(float(close_series.rolling(25).mean().iloc[-1]), 1)
-            ma75 = round(float(close_series.rolling(75).mean().iloc[-1]), 1)
+            ma5 = round(float(close_series.rolling(5).mean().iloc[-1]), decimals)
+            ma25 = round(float(close_series.rolling(25).mean().iloc[-1]), decimals)
+            ma75 = round(float(close_series.rolling(75).mean().iloc[-1]), decimals)
 
             vol_latest = int(vol_series.iloc[-1])
             vol_avg5 = float(vol_series.rolling(5).mean().iloc[-1])
@@ -111,27 +171,42 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
             if atr14 is None or latest_close <= 0:
                 continue
 
-            entry_price = math.floor(latest_close)
-            risk_per_share = max(1, math.ceil(atr14 * ATR_MULTIPLIER))
-            stop_price = max(1, entry_price - risk_per_share)
-            actual_risk_per_share = entry_price - stop_price
+            if is_jp:
+                entry_price = float(math.floor(latest_close))
+                risk_per_share = float(max(1, math.ceil(atr14 * ATR_MULTIPLIER)))
+                stop_price = float(max(1, entry_price - risk_per_share))
+                actual_risk_per_share = entry_price - stop_price
+                reward_per_share = float(round(actual_risk_per_share * RR_RATIO))
+                take_profit_price = entry_price + reward_per_share
+            else:
+                entry_price = round(latest_close, 2)
+                risk_per_share = round(max(0.05, atr14 * ATR_MULTIPLIER), 2)
+                stop_price = round(max(0.05, entry_price - risk_per_share), 2)
+                actual_risk_per_share = round(entry_price - stop_price, 2)
+                reward_per_share = round(actual_risk_per_share * RR_RATIO, 2)
+                take_profit_price = round(entry_price + reward_per_share, 2)
+
             if actual_risk_per_share <= 0:
                 continue
 
-            raw_shares = MAX_RISK_PER_TRADE / actual_risk_per_share
-            shares = math.floor(raw_shares / 100) * 100
-            if shares * entry_price > MAX_POSITION_AMOUNT:
-                shares = math.floor((MAX_POSITION_AMOUNT / entry_price) / 100) * 100
+            # 円換算で許容損失10,000円・投資上限300,000円に収まる株数を算出
+            risk_per_share_jpy = actual_risk_per_share * effective_fx
+            price_per_share_jpy = entry_price * effective_fx
 
-            if shares < 100:
-                min_100_risk = actual_risk_per_share * 100
-                skipped_logs.append(f"{name}: 100株損失({min_100_risk:,}円)が上限超過")
+            raw_shares = MAX_RISK_PER_TRADE_JPY / risk_per_share_jpy
+            shares = math.floor(raw_shares / unit_shares) * unit_shares
+
+            if shares * price_per_share_jpy > MAX_POSITION_AMOUNT_JPY:
+                shares = math.floor((MAX_POSITION_AMOUNT_JPY / price_per_share_jpy) / unit_shares) * unit_shares
+
+            if shares < unit_shares:
+                min_unit_risk_jpy = round(risk_per_share_jpy * unit_shares)
+                skipped_logs.append(f"{name}: 最小単元({unit_shares}株)損失約{min_unit_risk_jpy:,}円が上限超過")
                 continue
 
-            reward_per_share = round(actual_risk_per_share * RR_RATIO)
-            take_profit_price = entry_price + reward_per_share
-            est_loss = shares * actual_risk_per_share
-            est_profit = shares * reward_per_share
+            est_loss_jpy = round(shares * actual_risk_per_share * effective_fx)
+            est_profit_jpy = round(shares * reward_per_share * effective_fx)
+            position_amount_jpy = round(shares * entry_price * effective_fx)
 
             change_1d_pct = round(((latest_close - prev_close) / prev_close) * 100, 2)
             change_5d_pct = round(((latest_close - close_5d_ago) / close_5d_ago) * 100, 2)
@@ -157,6 +232,9 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
                 score += 1
 
             candidates.append({
+                "market": market,
+                "currency": "JPY" if is_jp else "USD",
+                "fx_rate": effective_fx,
                 "code": ticker,
                 "name": name,
                 "score": score,
@@ -171,15 +249,15 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
                 "rsi14": rsi14,
                 "vol_latest": vol_latest,
                 "vol_ratio_5d": vol_ratio_5d,
-                "atr14": round(atr14, 1),
+                "atr14": round(atr14, decimals),
                 "atr_pct": round((atr14 / latest_close) * 100, 2),
-                "entry_price": entry_price,
-                "stop_price": stop_price,
-                "take_profit_price": take_profit_price,
+                "entry_price": int(entry_price) if is_jp else entry_price,
+                "stop_price": int(stop_price) if is_jp else stop_price,
+                "take_profit_price": int(take_profit_price) if is_jp else take_profit_price,
                 "shares": shares,
-                "position_amount": shares * entry_price,
-                "est_loss": est_loss,
-                "est_profit": est_profit,
+                "position_amount_jpy": position_amount_jpy,
+                "est_loss_jpy": est_loss_jpy,
+                "est_profit_jpy": est_profit_jpy,
             })
         except Exception as e:
             skipped_logs.append(f"{name}: 取得エラー({e})")
@@ -189,13 +267,13 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
 
 
 def save_candidates_to_csv(selected: list[dict], date_str: str) -> None:
-    """日次の抽出候補をCSVに追記保存する（週次レビューの自動照合用）"""
+    """日次の抽出候補を日本語ヘッダー付きCSVに追記保存する（想定損益は円換算で統一記録）"""
     file_exists = os.path.exists(HISTORY_CSV)
     fieldnames = [
-        "signal_date", "code", "name", "shares", "entry_price",
-        "take_profit_price", "stop_price", "est_profit", "est_loss",
-        "rsi14", "vol_ratio_5d", "atr14", "trend_status",
-        "actual_traded", "manual_pnl"
+        "通知日", "銘柄コード", "銘柄名", "推奨株数", "新規指値",
+        "利確指値", "損切逆指値", "想定利益", "想定損失",
+        "RSI14", "出来高5日比", "ATR14", "トレンド判定",
+        "実発注有無", "実績損益"
     ]
 
     existing_keys = set()
@@ -203,7 +281,7 @@ def save_candidates_to_csv(selected: list[dict], date_str: str) -> None:
         with open(HISTORY_CSV, "r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                existing_keys.add((row.get("signal_date"), row.get("code")))
+                existing_keys.add((row.get("通知日"), row.get("銘柄コード")))
 
     with open(HISTORY_CSV, "a", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -213,40 +291,46 @@ def save_candidates_to_csv(selected: list[dict], date_str: str) -> None:
             if (date_str, c["code"]) in existing_keys:
                 continue
             writer.writerow({
-                "signal_date": date_str,
-                "code": c["code"],
-                "name": c["name"],
-                "shares": c["shares"],
-                "entry_price": c["entry_price"],
-                "take_profit_price": c["take_profit_price"],
-                "stop_price": c["stop_price"],
-                "est_profit": c["est_profit"],
-                "est_loss": c["est_loss"],
-                "rsi14": c["rsi14"],
-                "vol_ratio_5d": c["vol_ratio_5d"],
-                "atr14": c["atr14"],
-                "trend_status": c["trend_status"],
-                "actual_traded": "",
-                "manual_pnl": "",
+                "通知日": date_str,
+                "銘柄コード": c["code"],
+                "銘柄名": c["name"],
+                "推奨株数": c["shares"],
+                "新規指値": c["entry_price"],
+                "利確指値": c["take_profit_price"],
+                "損切逆指値": c["stop_price"],
+                "想定利益": c["est_profit_jpy"],
+                "想定損失": c["est_loss_jpy"],
+                "RSI14": c["rsi14"],
+                "出来高5日比": c["vol_ratio_5d"],
+                "ATR14": c["atr14"],
+                "トレンド判定": c["trend_status"],
+                "実発注有無": "",
+                "実績損益": "",
             })
 
 
-def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skipped_logs: list[str], today_str: str) -> str:
+def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skipped_logs: list[str], today_str: str, market: str, fx_rate: float) -> str:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("環境変数 GEMINI_API_KEY が設定されていません。")
 
     client = genai.Client(api_key=api_key)
+    is_jp = (market == "JP")
+    market_label = "日本株（30銘柄監視・100株単位）" if is_jp else f"米国株（20銘柄監視・1株単位・参考為替 1USD={fx_rate}円）"
+    unit_str = "円" if is_jp else "ドル"
+    total_watch = len(WATCHLIST_JP) if is_jp else len(WATCHLIST_US)
 
     prompt = f"""
-あなたは日本株スイングトレード向けの「定量分析・注文設計アシスタント」です。
+あなたはスイングトレード向けの「定量分析・注文設計アシスタント」です。
+対象市場：{market_label}
 以下のPython計算済み上位候補データ（最大{MAX_CANDIDATES}銘柄）について、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
 
 【厳守ルール】
 1. 数値（株価・株数・利確・損切り・想定損益・各指標値）は提供データの値をそのまま使い、勝手に再計算・改変しないこと。
-2. 候補が0件の場合は「本日は資金管理・テクニカル条件に合致する候補なし（見送り）」と出力すること。
-3. 各銘柄について、どの指標を根拠に選んだのか、また懸念点（高値掴みリスクや25日線割れ等）がある場合はそれも明記すること。
-4. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE:,}円・投資上限{MAX_POSITION_AMOUNT:,}円・RR比1:{RR_RATIO}）に基づく機械的スクリーニング結果であることを末尾に明記すること。
+2. 通貨単位は、株価・指値・TP・SL・MA・ATRは「{unit_str}」、必要資金・想定利益・想定損失は「円（円換算済み）」として記載すること。
+3. 候補が0件の場合は「本日は資金管理・テクニカル条件に合致する候補なし（見送り）」と出力すること。
+4. 各銘柄について、どの指標を根拠に選んだのか、また懸念点（高値掴みリスクや25日線割れ等）がある場合はそれも明記すること。
+5. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE_JPY:,}円・投資上限{MAX_POSITION_AMOUNT_JPY:,}円・RR比1:{RR_RATIO}）に基づく機械的スクリーニング結果であることを末尾に明記すること。
 
 【抽出済み上位候補データ】
 {top_candidates}
@@ -255,20 +339,20 @@ def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skippe
 {skipped_logs}
 
 【出力フォーマット】
-対象日：{today_str}（監視{len(WATCHLIST)}銘柄 → 枠内対象{total_in_budget}銘柄 → 抽出{len(top_candidates)}銘柄）
+対象日：{today_str}｜市場：{market_label}（監視{total_watch}銘柄 → 枠内対象{total_in_budget}銘柄 → 抽出{len(top_candidates)}銘柄）
 
 ■ 候補X：[name]（[code]）
 【IFDOCO注文値】
-・推奨株数：[shares]株（必要資金：[position_amount]円）
-① 新規買い（指値）：[entry_price]円
-② 利確売り（指値）：[take_profit_price]円（想定利益：+[est_profit]円）
-③ 損切り売り（逆指値）：[stop_price]円以下で成行（想定損失：-[est_loss]円）
+・推奨株数：[shares]株（必要資金：約[position_amount_jpy]円）
+① 新規買い（指値）：[entry_price]{unit_str}
+② 利確売り（指値）：[take_profit_price]{unit_str}（想定利益：約+[est_profit_jpy]円）
+③ 損切り売り（逆指値）：[stop_price]{unit_str}以下で成行（想定損失：約-[est_loss_jpy]円）
 
 【判断材料（テクニカル・ボラティリティ指標）】
 ・トレンド判定：[trend_status]
-・移動平均線：5日線 [ma5]円 / 25日線 [ma25]円（乖離率 [dev_ma25_pct]%） / 75日線 [ma75]円
+・移動平均線：5日線 [ma5]{unit_str} / 25日線 [ma25]{unit_str}（乖離率 [dev_ma25_pct]%） / 75日線 [ma75]{unit_str}
 ・騰落率・RSI：前日比 [change_1d_pct]% / 5日比 [change_5d_pct]% / RSI(14日) [rsi14]
-・出来高・値動き幅：出来高5日平均比 [vol_ratio_5d]倍 / ATR(14日) [atr14]円（株価の[atr_pct]%）
+・出来高・値動き幅：出来高5日平均比 [vol_ratio_5d]倍 / ATR(14日) [atr14]{unit_str}（株価の[atr_pct]%）
 ・選定理由と注意点：[指標に基づいた具体的な解説を2〜3行で]
 ---
 
@@ -276,11 +360,20 @@ def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skippe
 ・全体の相場傾向と注意点（発注前に直近5営業日以内の決算発表予定がないか必ず確認してください）
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
-    return response.text.strip()
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            text = (response.text or "").strip()
+            if text:
+                return text
+        except Exception as e:
+            print(f"[WARN] Gemini生成リトライ({attempt + 1}/3): {e}")
+            time.sleep(3 * (attempt + 1))
+
+    raise RuntimeError("Gemini APIの応答取得に3回失敗しました。")
 
 
 def send_gmail(subject: str, body: str) -> None:
@@ -302,18 +395,25 @@ def send_gmail(subject: str, body: str) -> None:
 
 
 def main():
+    parser = argparse.ArgumentParser(description="日米スイングトレード候補通知エージェント")
+    parser.add_argument("--market", choices=["JP", "US"], default="JP", help="対象市場 (JP または US)")
+    args = parser.parse_args()
+    market = args.market
+
     jst = timezone(timedelta(hours=9))
     today_str = datetime.now(jst).strftime("%Y-%m-%d")
 
-    candidates, skipped_logs = build_candidate_data()
+    fx_rate = 1.0 if market == "JP" else get_usdjpy_rate()
+    candidates, skipped_logs = build_candidate_data(market=market, fx_rate=fx_rate)
     top_candidates = candidates[:MAX_CANDIDATES]
 
     save_candidates_to_csv(top_candidates, today_str)
-    report = analyze_with_gemini(top_candidates, len(candidates), skipped_logs, today_str)
+    report = analyze_with_gemini(top_candidates, len(candidates), skipped_logs, today_str, market, fx_rate)
 
+    market_tag = "日本株30" if market == "JP" else "米国株20"
     print("=== 生成された通知内容 ===")
     print(report)
-    send_gmail(subject=f"【AI株通知】{today_str} IFDOCO注文候補", body=report)
+    send_gmail(subject=f"【AI株通知・{market_tag}】{today_str} IFDOCO注文候補", body=report)
     print("=== メール送信完了 ===")
 
 
