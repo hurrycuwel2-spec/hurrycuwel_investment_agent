@@ -1,4 +1,5 @@
 import os
+import csv
 import smtplib
 from email.mime.text import MIMEText
 from email.utils import formatdate
@@ -16,8 +17,8 @@ MAX_POSITION_AMOUNT = 300000    # 1銘柄あたりの最大投資上限額（円
 RR_RATIO = 2.0                  # 目標リスクリワード比（損切り幅 : 利確幅 = 1 : 2.0）
 ATR_MULTIPLIER = 1.5            # 損切り幅の目安（ATR14 × 倍率）
 MAX_CANDIDATES = 3              # 通知する最大銘柄数
+HISTORY_CSV = "trade_history.csv"
 
-# 監視銘柄リスト（単元株でもリスク管理枠に収まりやすい大型・主力株中心に20社）
 WATCHLIST = [
     {"code": "9432.T", "name": "日本電信電話（NTT）"},
     {"code": "9433.T", "name": "KDDI"},
@@ -43,20 +44,17 @@ WATCHLIST = [
 
 
 def calc_atr14(df: pd.DataFrame) -> float | None:
-    """直近14日間のATR（Average True Range）を計算する"""
     if df is None or len(df) < 16:
         return None
     high = df["High"]
     low = df["Low"]
     close = df["Close"]
     prev_close = close.shift(1)
-
     tr = pd.concat([
         high - low,
         (high - prev_close).abs(),
         (low - prev_close).abs()
     ], axis=1).max(axis=1)
-
     atr = tr.rolling(window=14).mean().iloc[-1]
     if pd.isna(atr) or atr <= 0:
         return None
@@ -64,7 +62,6 @@ def calc_atr14(df: pd.DataFrame) -> float | None:
 
 
 def calc_rsi14(close: pd.Series) -> float | None:
-    """直近14日間のRSIを計算する"""
     if close is None or len(close) < 15:
         return None
     delta = close.diff()
@@ -74,12 +71,10 @@ def calc_rsi14(close: pd.Series) -> float | None:
     if pd.isna(last_loss) or last_loss == 0:
         return 100.0
     rs = gain.iloc[-1] / last_loss
-    rsi = 100 - (100 / (1 + rs))
-    return round(float(rsi), 1)
+    return round(float(100 - (100 / (1 + rs))), 1)
 
 
 def build_candidate_data() -> tuple[list[dict], list[str]]:
-    """株価・各種テクニカル指標を取得し、IFDOCO計算用データと除外ログを生成する"""
     candidates = []
     skipped_logs = []
 
@@ -97,7 +92,6 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
             close_series = df["Close"].dropna()
             vol_series = df["Volume"].dropna()
             if len(close_series) < 76 or len(vol_series) < 6:
-                skipped_logs.append(f"{name}: 指標計算用の期間不足")
                 continue
 
             latest_close = round(float(close_series.iloc[-1]), 1)
@@ -114,12 +108,9 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
 
             atr14 = calc_atr14(df)
             rsi14 = calc_rsi14(close_series)
-
             if atr14 is None or latest_close <= 0:
-                skipped_logs.append(f"{name}: ATR計算不可")
                 continue
 
-            # エントリー基準と損切り・利確の試算（Python側で厳密計算）
             entry_price = math.floor(latest_close)
             risk_per_share = max(1, math.ceil(atr14 * ATR_MULTIPLIER))
             stop_price = max(1, entry_price - risk_per_share)
@@ -127,17 +118,14 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
             if actual_risk_per_share <= 0:
                 continue
 
-            # 100株単位での推奨株数算出
             raw_shares = MAX_RISK_PER_TRADE / actual_risk_per_share
             shares = math.floor(raw_shares / 100) * 100
-
-            # 最大投資上限額を超えないよう調整
             if shares * entry_price > MAX_POSITION_AMOUNT:
                 shares = math.floor((MAX_POSITION_AMOUNT / entry_price) / 100) * 100
 
             if shares < 100:
                 min_100_risk = actual_risk_per_share * 100
-                skipped_logs.append(f"{name}: 100株あたりの想定損失({min_100_risk:,}円)が上限({MAX_RISK_PER_TRADE:,}円)超過")
+                skipped_logs.append(f"{name}: 100株損失({min_100_risk:,}円)が上限超過")
                 continue
 
             reward_per_share = round(actual_risk_per_share * RR_RATIO)
@@ -149,19 +137,29 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
             change_5d_pct = round(((latest_close - close_5d_ago) / close_5d_ago) * 100, 2)
             dev_ma25_pct = round(((latest_close - ma25) / ma25) * 100, 2)
 
-            # トレンド状態のラベル化
             if latest_close > ma5 > ma25 > ma75:
                 trend_status = "強い上昇トレンド（パーフェクトオーダー）"
             elif latest_close > ma25 and ma25 > ma75:
-                trend_status = "上昇基調（25日線・75日線の上）"
+                trend_status = "上昇基調（25日線・75日線上）"
             elif latest_close > ma25:
                 trend_status = "短期反発（25日線上抜け）"
             else:
                 trend_status = "調整・25日線下推移"
 
+            score = 0
+            if latest_close > ma25:
+                score += 2
+            if ma25 > ma75:
+                score += 1
+            if 45 <= (rsi14 or 50) <= 68:
+                score += 2
+            if vol_ratio_5d >= 1.1:
+                score += 1
+
             candidates.append({
                 "code": ticker,
                 "name": name,
+                "score": score,
                 "close": latest_close,
                 "change_1d_pct": change_1d_pct,
                 "change_5d_pct": change_5d_pct,
@@ -186,40 +184,80 @@ def build_candidate_data() -> tuple[list[dict], list[str]]:
         except Exception as e:
             skipped_logs.append(f"{name}: 取得エラー({e})")
 
+    candidates.sort(key=lambda x: (x["score"], x["vol_ratio_5d"]), reverse=True)
     return candidates, skipped_logs
 
 
-def analyze_with_gemini(candidates: list[dict], skipped_logs: list[str]) -> str:
-    """計算済みデータをもとにGeminiで候補を絞り込み、判断材料付きの通知文面を作成する"""
+def save_candidates_to_csv(selected: list[dict], date_str: str) -> None:
+    """日次の抽出候補をCSVに追記保存する（週次レビューの自動照合用）"""
+    file_exists = os.path.exists(HISTORY_CSV)
+    fieldnames = [
+        "signal_date", "code", "name", "shares", "entry_price",
+        "take_profit_price", "stop_price", "est_profit", "est_loss",
+        "rsi14", "vol_ratio_5d", "atr14", "trend_status",
+        "actual_traded", "manual_pnl"
+    ]
+
+    existing_keys = set()
+    if file_exists:
+        with open(HISTORY_CSV, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                existing_keys.add((row.get("signal_date"), row.get("code")))
+
+    with open(HISTORY_CSV, "a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        for c in selected:
+            if (date_str, c["code"]) in existing_keys:
+                continue
+            writer.writerow({
+                "signal_date": date_str,
+                "code": c["code"],
+                "name": c["name"],
+                "shares": c["shares"],
+                "entry_price": c["entry_price"],
+                "take_profit_price": c["take_profit_price"],
+                "stop_price": c["stop_price"],
+                "est_profit": c["est_profit"],
+                "est_loss": c["est_loss"],
+                "rsi14": c["rsi14"],
+                "vol_ratio_5d": c["vol_ratio_5d"],
+                "atr14": c["atr14"],
+                "trend_status": c["trend_status"],
+                "actual_traded": "",
+                "manual_pnl": "",
+            })
+
+
+def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skipped_logs: list[str], today_str: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("環境変数 GEMINI_API_KEY が設定されていません。")
 
     client = genai.Client(api_key=api_key)
-    jst = timezone(timedelta(hours=9))
-    today_str = datetime.now(jst).strftime("%Y/%m/%d")
 
     prompt = f"""
 あなたは日本株スイングトレード向けの「定量分析・注文設計アシスタント」です。
-以下のPython計算済みデータ（全{len(WATCHLIST)}銘柄中、資金管理枠内に収まった{len(candidates)}銘柄）から、
-トレンド・RSI・出来高のバランスが良いものを最大{MAX_CANDIDATES}銘柄選び、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
+以下のPython計算済み上位候補データ（最大{MAX_CANDIDATES}銘柄）について、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
 
 【厳守ルール】
 1. 数値（株価・株数・利確・損切り・想定損益・各指標値）は提供データの値をそのまま使い、勝手に再計算・改変しないこと。
-2. 各銘柄について、どの指標（移動平均線・RSI・出来高比・ATR・騰落率）を根拠に選んだのか、また懸念点（高値掴みリスクや25日線割れ等）がある場合はそれも明記すること。
-3. 候補が0件の場合は「本日は資金管理・テクニカル条件に合致する候補なし（見送り）」と出力すること。
+2. 候補が0件の場合は「本日は資金管理・テクニカル条件に合致する候補なし（見送り）」と出力すること。
+3. 各銘柄について、どの指標を根拠に選んだのか、また懸念点（高値掴みリスクや25日線割れ等）がある場合はそれも明記すること。
 4. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE:,}円・投資上限{MAX_POSITION_AMOUNT:,}円・RR比1:{RR_RATIO}）に基づく機械的スクリーニング結果であることを末尾に明記すること。
 
-【資金管理枠内の候補データ】
-{candidates}
+【抽出済み上位候補データ】
+{top_candidates}
 
 【資金管理枠外などで除外された銘柄ログ】
 {skipped_logs}
 
 【出力フォーマット】
-対象日：{today_str}（監視{len(WATCHLIST)}銘柄 → 枠内対象{len(candidates)}銘柄 → 抽出最大{MAX_CANDIDATES}銘柄）
+対象日：{today_str}（監視{len(WATCHLIST)}銘柄 → 枠内対象{total_in_budget}銘柄 → 抽出{len(top_candidates)}銘柄）
 
-■ 候補X：[銘柄名]（[code]）
+■ 候補X：[name]（[code]）
 【IFDOCO注文値】
 ・推奨株数：[shares]株（必要資金：[position_amount]円）
 ① 新規買い（指値）：[entry_price]円
@@ -233,11 +271,9 @@ def analyze_with_gemini(candidates: list[dict], skipped_logs: list[str]) -> str:
 ・出来高・値動き幅：出来高5日平均比 [vol_ratio_5d]倍 / ATR(14日) [atr14]円（株価の[atr_pct]%）
 ・選定理由と注意点：[指標に基づいた具体的な解説を2〜3行で]
 ---
-（※候補2、候補3があれば同様に出力）
 
 【本日のスクリーニング総括】
-・選ばれた理由・見送り銘柄の傾向を2行程度で要約
-・注意点：発注前に直近5営業日以内の決算発表予定や悪材料ニュースがないか必ず確認してください。
+・全体の相場傾向と注意点（発注前に直近5営業日以内の決算発表予定がないか必ず確認してください）
 """
 
     response = client.models.generate_content(
@@ -248,11 +284,9 @@ def analyze_with_gemini(candidates: list[dict], skipped_logs: list[str]) -> str:
 
 
 def send_gmail(subject: str, body: str) -> None:
-    """Gmail（SMTP + アプリパスワード）で自分宛に通知メールを送信する"""
     sender = os.environ.get("GMAIL_SENDER")
     app_password = os.environ.get("GMAIL_APP_PASSWORD")
     recipient = os.environ.get("GMAIL_RECIPIENT") or sender
-
     if not sender or not app_password:
         raise RuntimeError("環境変数 GMAIL_SENDER または GMAIL_APP_PASSWORD が設定されていません。")
 
@@ -268,11 +302,18 @@ def send_gmail(subject: str, body: str) -> None:
 
 
 def main():
+    jst = timezone(timedelta(hours=9))
+    today_str = datetime.now(jst).strftime("%Y-%m-%d")
+
     candidates, skipped_logs = build_candidate_data()
-    report = analyze_with_gemini(candidates, skipped_logs)
+    top_candidates = candidates[:MAX_CANDIDATES]
+
+    save_candidates_to_csv(top_candidates, today_str)
+    report = analyze_with_gemini(top_candidates, len(candidates), skipped_logs, today_str)
+
     print("=== 生成された通知内容 ===")
     print(report)
-    send_gmail(subject="【AI株通知】本日のIFDOCO注文候補（判断材料付き）", body=report)
+    send_gmail(subject=f"【AI株通知】{today_str} IFDOCO注文候補", body=report)
     print("=== メール送信完了 ===")
 
 
