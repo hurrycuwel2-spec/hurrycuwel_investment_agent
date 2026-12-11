@@ -1,4 +1,4 @@
-name: Daily JP Stock Agent
+name: Daily JP Stock Agent (30)
 
 on:
   schedule:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  run-agent:
+  run-agent-jp:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,18 +25,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install google-genai yfinance pandas
 
-      - name: Run stock agent script
+      - name: Run JP stock agent script
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_RECIPIENT: ${{ secrets.GMAIL_RECIPIENT }}
-        run: python stock_agent.py
+        run: python stock_agent.py --market JP
 
       - name: Save trade history CSV
         run: |
+          git pull --rebase || true
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add trade_history.csv
-          git diff --staged --quiet || git commit -m "chore: update trade_history.csv"
+          git diff --staged --quiet || git commit -m "chore: update trade_history.csv (JP)"
           git push
