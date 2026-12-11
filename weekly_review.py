@@ -25,22 +25,22 @@ CURRENT_CONFIG = {
 
 
 def evaluate_trades(df: pd.DataFrame) -> pd.DataFrame:
-    """trade_history.csv の各シグナルについて、翌営業日以降の株価からIFDOCO結果を自動判定する"""
+    """日本語ヘッダー版の trade_history.csv から翌営業日以降の株価と照合してIFDOCO結果を判定する"""
     results = []
     jst = timezone(timedelta(hours=9))
     today = datetime.now(jst).date()
 
     for _, row in df.iterrows():
-        sig_date_str = str(row["signal_date"])
-        ticker = str(row["code"])
-        shares = int(row["shares"])
-        entry_price = float(row["entry_price"])
-        tp_price = float(row["take_profit_price"])
-        sl_price = float(row["stop_price"])
-        est_profit = float(row["est_profit"])
-        est_loss = float(row["est_loss"])
+        sig_date_str = str(row["通知日"]).strip()
+        ticker = str(row["銘柄コード"]).strip()
+        shares = int(float(row["推奨株数"]))
+        entry_price = float(row["新規指値"])
+        tp_price = float(row["利確指値"])
+        sl_price = float(row["損切逆指値"])
+        est_profit = float(row["想定利益"])
+        est_loss = float(row["想定損失"])
 
-        manual_pnl = str(row.get("manual_pnl", "")).strip()
+        manual_pnl = str(row.get("実績損益", "")).strip()
         if manual_pnl != "" and manual_pnl.lower() != "nan":
             pnl_val = float(manual_pnl)
             status = "利確(実績)" if pnl_val > 0 else ("損切(実績)" if pnl_val < 0 else "同値撤退")
@@ -138,9 +138,9 @@ def generate_review_chart(eval_df: pd.DataFrame) -> bytes:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2), dpi=140)
     fig.patch.set_facecolor("#ffffff")
 
-    daily = eval_df.groupby("signal_date", as_index=False)["pnl"].sum().sort_values("signal_date")
+    daily = eval_df.groupby("通知日", as_index=False)["pnl"].sum().sort_values("通知日")
     daily["cum_pnl"] = daily["pnl"].cumsum()
-    dates = [d[5:] for d in daily["signal_date"]]
+    dates = [str(d)[5:] for d in daily["通知日"]]
     colors = ["#16a34a" if v >= 0 else "#dc2626" for v in daily["pnl"]]
 
     ax1.bar(dates, daily["pnl"], color=colors, alpha=0.75, width=0.5, label="Daily PnL (JPY)")
@@ -195,8 +195,8 @@ def generate_ai_improvement_advice(eval_df: pd.DataFrame, metrics: dict) -> str:
 
     client = genai.Client(api_key=api_key)
     records_summary = eval_df[[
-        "signal_date", "code", "name", "status", "pnl",
-        "rsi14", "vol_ratio_5d", "atr14", "trend_status"
+        "通知日", "銘柄コード", "銘柄名", "status", "pnl",
+        "RSI14", "出来高5日比", "ATR14", "トレンド判定"
     ]].tail(30).to_dict(orient="records")
 
     prompt = f"""
@@ -247,9 +247,9 @@ def build_html_email(eval_df: pd.DataFrame, metrics: dict, ai_advice_html: str) 
 
         rows_html += f"""
         <tr style="border-bottom:1px solid #e2e8f0;">
-          <td style="padding:8px; font-size:12px;">{r['signal_date']}</td>
-          <td style="padding:8px; font-size:12px;"><strong>{r['name']}</strong><br><span style="color:#64748b;">{r['code']}</span></td>
-          <td style="padding:8px; font-size:12px; text-align:right;">{int(r['entry_price']):,}円<br><span style="color:#64748b; font-size:11px;">TP:{int(r['take_profit_price']):,} / SL:{int(r['stop_price']):,}</span></td>
+          <td style="padding:8px; font-size:12px;">{r['通知日']}</td>
+          <td style="padding:8px; font-size:12px;"><strong>{r['銘柄名']}</strong><br><span style="color:#64748b;">{r['銘柄コード']}</span></td>
+          <td style="padding:8px; font-size:12px; text-align:right;">{int(float(r['新規指値'])):,}円<br><span style="color:#64748b; font-size:11px;">TP:{int(float(r['利確指値'])):,} / SL:{int(float(r['損切逆指値'])):,}</span></td>
           <td style="padding:8px; font-size:12px; text-align:center;">
             <span style="background:{badge_bg}; color:{badge_fg}; padding:3px 7px; border-radius:4px; font-weight:bold; font-size:11px;">{status}</span>
           </td>
@@ -319,7 +319,7 @@ def build_html_email(eval_df: pd.DataFrame, metrics: dict, ai_advice_html: str) 
         </table>
 
         <p style="font-size:11px; color:#94a3b8; margin-top:20px;">
-          ※本レポートは <code>trade_history.csv</code> のシグナル価格と日足四本値（始値・高値・安値・終値）に基づく自動検証結果です。手動の実損益を反映したい場合は CSV の <code>manual_pnl</code> 列に金額を入力してください。
+          ※本レポートは <code>trade_history.csv</code> のシグナル価格と日足四本値（始値・高値・安値・終値）に基づく自動検証結果です。手動の実損益を反映したい場合は CSV の <code>実績損益</code> 列に金額を入力してください。
         </p>
       </div>
     </body>
