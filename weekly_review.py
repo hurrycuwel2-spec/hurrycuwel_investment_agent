@@ -432,3 +432,9 @@ def main():
         subject=f"【AI株週次レビュー】{today_str} 損失・勝率レポート＆ロジック改善案",
         html_body=html_body,
         chart_png=chart_png,
+    )
+    print("=== 週次レビューHTMLメール送信完了 ===")
+
+
+if __name__ == "__main__":
+    main()
