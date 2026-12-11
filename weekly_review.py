@@ -1,5 +1,6 @@
 import os
 import io
+import time
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -24,32 +25,62 @@ CURRENT_CONFIG = {
 }
 
 
+def pick_col(row: pd.Series, candidates: list[str], default=""):
+    """複数の列名候補から存在する値を安全に取得する"""
+    for col in candidates:
+        if col in row.index:
+            val = row[col]
+            if pd.notna(val) and str(val).strip() != "":
+                return val
+    return default
+
+
 def evaluate_trades(df: pd.DataFrame) -> pd.DataFrame:
-    """日本語ヘッダー版の trade_history.csv から翌営業日以降の株価と照合してIFDOCO結果を判定する"""
+    """trade_history.csv の各シグナルについて、翌営業日以降の株価からIFDOCO結果を自動判定する"""
     results = []
     jst = timezone(timedelta(hours=9))
     today = datetime.now(jst).date()
 
     for _, row in df.iterrows():
-        sig_date_str = str(row["通知日"]).strip()
-        ticker = str(row["銘柄コード"]).strip()
-        shares = int(float(row["推奨株数"]))
-        entry_price = float(row["新規指値"])
-        tp_price = float(row["利確指値"])
-        sl_price = float(row["損切逆指値"])
-        est_profit = float(row["想定利益"])
-        est_loss = float(row["想定損失"])
+        sig_date_str = str(pick_col(row, ["通知日", "signal_date"], "")).strip()
+        ticker = str(pick_col(row, ["銘柄コード", "コード", "code"], "")).strip()
+        name = str(pick_col(row, ["銘柄名", "名前", "name"], ticker)).strip()
+        shares = int(float(pick_col(row, ["推奨株数", "共有", "shares"], 100)))
+        entry_price = float(pick_col(row, ["新規指値", "エントリー価格", "entry_price"], 0))
+        tp_price = float(pick_col(row, ["利確指値", "take_profit_price"], 0))
+        sl_price = float(pick_col(row, ["損切逆指値", "stop_price"], 0))
+        est_profit = float(pick_col(row, ["想定利益", "est_profit"], 0))
+        est_loss = float(pick_col(row, ["想定損失", "est_loss"], 0))
+        rsi14 = pick_col(row, ["RSI14", "rsi14"], "")
+        vol_ratio_5d = pick_col(row, ["出来高5日比", "vol_ratio_5d"], "")
+        atr14 = pick_col(row, ["ATR14", "atr14"], "")
+        trend_status = pick_col(row, ["トレンド判定", "トレンドステータス", "trend_status"], "")
 
-        manual_pnl = str(row.get("実績損益", "")).strip()
+        normalized = {
+            "通知日": sig_date_str,
+            "銘柄コード": ticker,
+            "銘柄名": name,
+            "推奨株数": shares,
+            "新規指値": entry_price,
+            "利確指値": tp_price,
+            "損切逆指値": sl_price,
+            "想定利益": est_profit,
+            "想定損失": est_loss,
+            "RSI14": rsi14,
+            "出来高5日比": vol_ratio_5d,
+            "ATR14": atr14,
+            "トレンド判定": trend_status,
+        }
+
+        manual_pnl = str(pick_col(row, ["実績損益", "manual_pnl"], "")).strip()
         if manual_pnl != "" and manual_pnl.lower() != "nan":
             pnl_val = float(manual_pnl)
             status = "利確(実績)" if pnl_val > 0 else ("損切(実績)" if pnl_val < 0 else "同値撤退")
-            results.append({
-                **row.to_dict(),
-                "status": status,
-                "pnl": pnl_val,
-                "exit_date": "-",
-            })
+            results.append({**normalized, "status": status, "pnl": pnl_val, "exit_date": "-"})
+            continue
+
+        if not sig_date_str or not ticker or entry_price <= 0:
+            results.append({**normalized, "status": "データ不備", "pnl": 0.0, "exit_date": "-"})
             continue
 
         try:
@@ -62,12 +93,7 @@ def evaluate_trades(df: pd.DataFrame) -> pd.DataFrame:
                 hist.columns = hist.columns.get_level_values(0)
 
             if hist is None or hist.empty:
-                results.append({
-                    **row.to_dict(),
-                    "status": "待機中(翌営業日未到来)",
-                    "pnl": 0.0,
-                    "exit_date": "-",
-                })
+                results.append({**normalized, "status": "待機中(翌営業日未到来)", "pnl": 0.0, "exit_date": "-"})
                 continue
 
             entered = False
@@ -86,12 +112,12 @@ def evaluate_trades(df: pd.DataFrame) -> pd.DataFrame:
                     if low_p <= entry_price:
                         entered = True
                         actual_entry = min(open_p, entry_price)
-                        if low_p <= sl_price:
+                        if sl_price > 0 and low_p <= sl_price:
                             status = "損切り(SL)"
                             pnl = -abs(est_loss)
                             exit_date = bar_date
                             break
-                        elif high_p >= tp_price:
+                        elif tp_price > 0 and high_p >= tp_price:
                             status = "利確(TP)"
                             pnl = abs(est_profit)
                             exit_date = bar_date
@@ -101,12 +127,12 @@ def evaluate_trades(df: pd.DataFrame) -> pd.DataFrame:
                             pnl = round((close_p - actual_entry) * shares, 0)
                     continue
 
-                if low_p <= sl_price:
+                if sl_price > 0 and low_p <= sl_price:
                     status = "損切り(SL)"
                     pnl = -abs(est_loss)
                     exit_date = bar_date
                     break
-                elif high_p >= tp_price:
+                elif tp_price > 0 and high_p >= tp_price:
                     status = "利確(TP)"
                     pnl = abs(est_profit)
                     exit_date = bar_date
@@ -115,19 +141,9 @@ def evaluate_trades(df: pd.DataFrame) -> pd.DataFrame:
                     status = "保有中(未決済)"
                     pnl = round((close_p - entry_price) * shares, 0)
 
-            results.append({
-                **row.to_dict(),
-                "status": status,
-                "pnl": pnl,
-                "exit_date": exit_date,
-            })
+            results.append({**normalized, "status": status, "pnl": pnl, "exit_date": exit_date})
         except Exception:
-            results.append({
-                **row.to_dict(),
-                "status": "取得エラー",
-                "pnl": 0.0,
-                "exit_date": "-",
-            })
+            results.append({**normalized, "status": "取得エラー", "pnl": 0.0, "exit_date": "-"})
 
     return pd.DataFrame(results)
 
@@ -188,10 +204,10 @@ def generate_review_chart(eval_df: pd.DataFrame) -> bytes:
 
 
 def generate_ai_improvement_advice(eval_df: pd.DataFrame, metrics: dict) -> str:
-    """実績データと損失傾向をもとにGeminiからロジック改善提案を生成する"""
+    """実績データと損失傾向をもとにGeminiからロジック改善提案を生成する（503時はリトライ・フォールバック）"""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        raise RuntimeError("環境変数 GEMINI_API_KEY が設定されていません。")
+        return "<ul><li>GEMINI_API_KEY 未設定のためAI改善提案をスキップしました。</li></ul>"
 
     client = genai.Client(api_key=api_key)
     records_summary = eval_df[[
@@ -218,13 +234,21 @@ def generate_ai_improvement_advice(eval_df: pd.DataFrame, metrics: dict) -> str:
 3. 来週 `stock_agent.py` で調整すべき具体的な数値変更案（例：ATR_MULTIPLIER を 1.5 → 1.8 に変更、RSI上限 68 追加など）を2〜3個
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
-    text = response.text.strip()
-    text = text.replace("```html", "").replace("```", "").strip()
-    return text
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            text = (response.text or "").strip()
+            text = text.replace("```html", "").replace("```", "").strip()
+            if text:
+                return text
+        except Exception as e:
+            print(f"[WARN] Gemini改善提案の生成でリトライ({attempt + 1}/3): {e}")
+            time.sleep(3 * (attempt + 1))
+
+    return "<ul><li>現在Gemini APIが一時的に混み合っているため、AI改善提案は次回レポートに持ち越します（KPI・グラフ・検証一覧は正常集計済みです）。</li></ul>"
 
 
 def build_html_email(eval_df: pd.DataFrame, metrics: dict, ai_advice_html: str) -> str:
@@ -370,7 +394,7 @@ def main():
     wins = eval_df[eval_df["status"].str.contains("利確")]
     losses = eval_df[eval_df["status"].str.contains("損切")]
     closed_count = len(wins) + len(losses)
-    entered_df = eval_df[~eval_df["status"].str.contains("未約定|待機中|エラー")]
+    entered_df = eval_df[~eval_df["status"].str.contains("未約定|待機中|エラー|データ不備")]
 
     metrics = {
         "total_signals": len(eval_df),
