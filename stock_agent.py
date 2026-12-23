@@ -17,8 +17,10 @@ from google import genai
 # ==========================================
 MAX_RISK_PER_TRADE_JPY = 10000      # 1トレードあたりの最大許容損失額（円）
 MAX_POSITION_AMOUNT_JPY = 300000    # 1銘柄あたりの最大投資上限額（円）
-RR_RATIO = 2.0                      # 目標リスクリワード比（損切り幅 : 利確幅 = 1 : 2.0）
-ATR_MULTIPLIER = 1.5                # 損切り幅の目安（ATR14 × 倍率）
+RR_RATIO = 2.5                      # 目標リスクリワード比（損切り幅 : 利確幅 = 1 : 2.5）
+ATR_MULTIPLIER = 2.0                # 損切り幅の目安（ATR14 × 倍率）
+RSI_UPPER_LIMIT = 65.0              # RSI上限フィルター（65超の高値圏は除外）
+EARNINGS_ALERT_DAYS = 7             # 決算発表までこの日数以内なら自動除外
 MAX_CANDIDATES = 3                  # 1回の通知で抽出する最大銘柄数
 HISTORY_CSV = "trade_history.csv"
 
@@ -128,11 +130,75 @@ def calc_rsi14(close: pd.Series) -> float | None:
     return round(float(100 - (100 / (1 + rs))), 1)
 
 
+def get_qualitative_info(ticker: str, today_jst) -> dict:
+    """yfinanceから直近ニュース見出しと次回決算予定日を取得する"""
+    info = {
+        "news_headlines": [],
+        "earnings_date": None,
+        "earnings_days_left": None,
+        "upcoming_earnings": False,
+    }
+    try:
+        t_obj = yf.Ticker(ticker)
+
+        # 1. 直近ニュース見出し（最大5件）
+        try:
+            raw_news = t_obj.news or []
+            headlines = []
+            for item in raw_news[:5]:
+                if not isinstance(item, dict):
+                    continue
+                title = item.get("title")
+                if not title and isinstance(item.get("content"), dict):
+                    title = item["content"].get("title")
+                if title:
+                    headlines.append(str(title).strip())
+            info["news_headlines"] = headlines
+        except Exception:
+            pass
+
+        # 2. 次回決算予定日
+        try:
+            cal = t_obj.calendar
+            earnings_dates = None
+            if isinstance(cal, dict):
+                earnings_dates = cal.get("Earnings Date")
+            elif isinstance(cal, pd.DataFrame) and not cal.empty:
+                if "Earnings Date" in cal.index:
+                    earnings_dates = cal.loc["Earnings Date"].dropna().tolist()
+
+            if earnings_dates:
+                next_dt = earnings_dates[0] if isinstance(earnings_dates, (list, tuple)) else earnings_dates
+                if hasattr(next_dt, "date"):
+                    next_date = next_dt.date()
+                elif isinstance(next_dt, str):
+                    next_date = datetime.fromisoformat(next_dt[:10]).date()
+                else:
+                    next_date = None
+
+                if next_date is not None:
+                    days_left = (next_date - today_jst).days
+                    if days_left >= 0:
+                        info["earnings_date"] = str(next_date)
+                        info["earnings_days_left"] = days_left
+                        if days_left <= EARNINGS_ALERT_DAYS:
+                            info["upcoming_earnings"] = True
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    return info
+
+
 def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[str]]:
     watchlist = WATCHLIST_JP if market == "JP" else WATCHLIST_US
     is_jp = (market == "JP")
     unit_shares = 100 if is_jp else 1
     effective_fx = 1.0 if is_jp else fx_rate
+
+    jst = timezone(timedelta(hours=9))
+    today_jst = datetime.now(jst).date()
 
     candidates = []
     skipped_logs = []
@@ -169,6 +235,19 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
             atr14 = calc_atr14(df)
             rsi14 = calc_rsi14(close_series)
             if atr14 is None or latest_close <= 0:
+                continue
+
+            # RSI上限フィルター（買われすぎ圏の除外）
+            if rsi14 is not None and rsi14 > RSI_UPPER_LIMIT:
+                skipped_logs.append(f"{name}: RSI({rsi14})が上限({RSI_UPPER_LIMIT})超過")
+                continue
+
+            # 定性情報取得＆決算7日以内の自動除外
+            qual = get_qualitative_info(ticker, today_jst)
+            if qual["upcoming_earnings"]:
+                skipped_logs.append(
+                    f"{name}: 決算発表が{qual['earnings_days_left']}日後({qual['earnings_date']})のため自動除外"
+                )
                 continue
 
             if is_jp:
@@ -226,7 +305,7 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
                 score += 2
             if ma25 > ma75:
                 score += 1
-            if 45 <= (rsi14 or 50) <= 68:
+            if 45 <= (rsi14 or 50) <= RSI_UPPER_LIMIT:
                 score += 2
             if vol_ratio_5d >= 1.1:
                 score += 1
@@ -258,6 +337,9 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
                 "position_amount_jpy": position_amount_jpy,
                 "est_loss_jpy": est_loss_jpy,
                 "est_profit_jpy": est_profit_jpy,
+                "earnings_date": qual["earnings_date"] or "取得なし",
+                "earnings_days_left": qual["earnings_days_left"],
+                "news_headlines": qual["news_headlines"],
             })
         except Exception as e:
             skipped_logs.append(f"{name}: 取得エラー({e})")
@@ -321,25 +403,26 @@ def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skippe
     total_watch = len(WATCHLIST_JP) if is_jp else len(WATCHLIST_US)
 
     prompt = f"""
-あなたはスイングトレード向けの「定量分析・注文設計アシスタント」です。
+あなたはスイングトレード向けの「定量＋定性分析・注文設計アシスタント」です。
 対象市場：{market_label}
-以下のPython計算済み上位候補データ（最大{MAX_CANDIDATES}銘柄）について、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
+以下のPython計算済み上位候補データ（最大{MAX_CANDIDATES}銘柄・決算{EARNINGS_ALERT_DAYS}日以内およびRSI>{RSI_UPPER_LIMIT}は除外済み）について、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
 
 【厳守ルール】
 1. 数値（株価・株数・利確・損切り・想定損益・各指標値）は提供データの値をそのまま使い、勝手に再計算・改変しないこと。
 2. 通貨単位は、株価・指値・TP・SL・MA・ATRは「{unit_str}」、必要資金・想定利益・想定損失は「円（円換算済み）」として記載すること。
-3. 候補が0件の場合は「本日は資金管理・テクニカル条件に合致する候補なし（見送り）」と出力すること。
-4. 各銘柄について、どの指標を根拠に選んだのか、また懸念点（高値掴みリスクや25日線割れ等）がある場合はそれも明記すること。
-5. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE_JPY:,}円・投資上限{MAX_POSITION_AMOUNT_JPY:,}円・RR比1:{RR_RATIO}）に基づく機械的スクリーニング結果であることを末尾に明記すること。
+3. 候補が0件の場合は「本日は資金管理・テクニカル・定性条件に合致する候補なし（見送り）」と出力すること。
+4. 各銘柄について、テクニカル指標だけでなく提供された次回決算予定日（earnings_date）および直近ニュース見出し（news_headlines）を必ず記載すること。空または取得不可の場合は「取得なし」とそのまま明記し、絶対に省略しないこと。
+5. 明確な悪材料（不祥事・下方修正・公募増資等）がある場合は見送り注意を促すこと。
+6. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE_JPY:,}円・投資上限{MAX_POSITION_AMOUNT_JPY:,}円・ATR倍率{ATR_MULTIPLIER}・RR比1:{RR_RATIO}・RSI上限{RSI_UPPER_LIMIT}・決算{EARNINGS_ALERT_DAYS}日以内除外）に基づく機械的スクリーニング結果であることを末尾に明記すること。
 
-【抽出済み上位候補データ】
+【抽出済み上位候補データ（定性情報含む）】
 {top_candidates}
 
-【資金管理枠外などで除外された銘柄ログ】
+【除外された銘柄ログ（資金枠・RSI上限・決算近接など）】
 {skipped_logs}
 
 【出力フォーマット】
-対象日：{today_str}｜市場：{market_label}（監視{total_watch}銘柄 → 枠内対象{total_in_budget}銘柄 → 抽出{len(top_candidates)}銘柄）
+対象日：{today_str}｜市場：{market_label}（監視{total_watch}銘柄 → 条件通過{total_in_budget}銘柄 → 抽出{len(top_candidates)}銘柄）
 
 ■ 候補X：[name]（[code]）
 【IFDOCO注文値】
@@ -348,16 +431,18 @@ def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skippe
 ② 利確売り（指値）：[take_profit_price]{unit_str}（想定利益：約+[est_profit_jpy]円）
 ③ 損切り売り（逆指値）：[stop_price]{unit_str}以下で成行（想定損失：約-[est_loss_jpy]円）
 
-【判断材料（テクニカル・ボラティリティ指標）】
+【判断材料（テクニカル・ボラティリティ・定性情報）】
 ・トレンド判定：[trend_status]
 ・移動平均線：5日線 [ma5]{unit_str} / 25日線 [ma25]{unit_str}（乖離率 [dev_ma25_pct]%） / 75日線 [ma75]{unit_str}
 ・騰落率・RSI：前日比 [change_1d_pct]% / 5日比 [change_5d_pct]% / RSI(14日) [rsi14]
 ・出来高・値動き幅：出来高5日平均比 [vol_ratio_5d]倍 / ATR(14日) [atr14]{unit_str}（株価の[atr_pct]%）
-・選定理由と注意点：[指標に基づいた具体的な解説を2〜3行で]
+・決算予定：[earnings_date]
+・直近ニュース：[news_headlinesの見出しを要約または列挙。空なら「取得なし」と明記]
+・選定理由と注意点：[テクニカル指標と直近ニュース・イベントを踏まえた具体的な解説を2〜4行で]
 ---
 
 【本日のスクリーニング総括】
-・全体の相場傾向と注意点（発注前に直近5営業日以内の決算発表予定がないか必ず確認してください）
+・全体の相場傾向と注意点（除外された銘柄の主な理由や、発注前の最終確認ポイント）
 """
 
     for attempt in range(3):
@@ -419,4 +504,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
