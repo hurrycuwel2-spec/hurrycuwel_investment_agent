@@ -40,9 +40,10 @@ MAX_CANDIDATES = _env_int("MAX_CANDIDATES", 3)                           # 1回�
 HISTORY_CSV = os.environ.get("HISTORY_CSV", "trade_history.csv")
 
 # ==========================================
-# 2. 監視リスト（国内30銘柄 ＋ 米国20銘柄 = 計50銘柄）
+# 2. 監視リスト（国内60銘柄 ＋ 米国20銘柄 = 計80銘柄）
 # ==========================================
 WATCHLIST_JP = [
+    # --- 既存30銘柄 ---
     {"code": "9432.T", "name": "日本電信電話（NTT）"},
     {"code": "9433.T", "name": "KDDI"},
     {"code": "9434.T", "name": "ソフトバンク"},
@@ -73,6 +74,37 @@ WATCHLIST_JP = [
     {"code": "8035.T", "name": "東京エレクトロン"},
     {"code": "6857.T", "name": "アドバンテスト"},
     {"code": "1812.T", "name": "鹿島建設"},
+    # --- 追加30銘柄 ---
+    {"code": "9020.T", "name": "東日本旅客鉄道（JR東日本）"},
+    {"code": "9021.T", "name": "西日本旅客鉄道（JR西日本）"},
+    {"code": "9531.T", "name": "東京ガス"},
+    {"code": "9532.T", "name": "大阪ガス"},
+    {"code": "9503.T", "name": "関西電力"},
+    {"code": "3407.T", "name": "旭化成"},
+    {"code": "4005.T", "name": "住友化学"},
+    {"code": "4188.T", "name": "三菱ケミカルグループ"},
+    {"code": "5201.T", "name": "AGC"},
+    {"code": "5713.T", "name": "住友金属鉱山"},
+    {"code": "8766.T", "name": "東京海上ホールディングス"},
+    {"code": "8725.T", "name": "MS&ADインシュアランスグループ"},
+    {"code": "8630.T", "name": "SOMPOホールディングス"},
+    {"code": "8591.T", "name": "オリックス"},
+    {"code": "8267.T", "name": "イオン"},
+    {"code": "3382.T", "name": "セブン＆アイ・ホールディングス"},
+    {"code": "9843.T", "name": "ニトリホールディングス"},
+    {"code": "2802.T", "name": "味の素"},
+    {"code": "2502.T", "name": "アサヒグループホールディングス"},
+    {"code": "2503.T", "name": "キリンホールディングス"},
+    {"code": "4452.T", "name": "花王"},
+    {"code": "6301.T", "name": "小松製作所"},
+    {"code": "6326.T", "name": "クボタ"},
+    {"code": "6503.T", "name": "三菱電機"},
+    {"code": "6981.T", "name": "村田製作所"},
+    {"code": "8801.T", "name": "三井不動産"},
+    {"code": "8802.T", "name": "三菱地所"},
+    {"code": "4755.T", "name": "楽天グループ"},
+    {"code": "4689.T", "name": "LINEヤフー"},
+    {"code": "7201.T", "name": "日産自動車"},
 ]
 
 WATCHLIST_US = [
@@ -177,115 +209,4 @@ def get_open_cooldown_codes(today_jst, cooldown_days: int) -> dict[str, str]:
     return blocked
 
 
-def get_qualitative_info(ticker: str, today_jst, earnings_alert_days: int) -> dict:
-    """yfinanceから直近ニュース見出しと次回決算予定日を取得する"""
-    info = {
-        "news_headlines": [],
-        "earnings_date": None,
-        "earnings_days_left": None,
-        "upcoming_earnings": False,
-    }
-    try:
-        t_obj = yf.Ticker(ticker)
-
-        try:
-            raw_news = t_obj.news or []
-            headlines = []
-            for item in raw_news[:5]:
-                if not isinstance(item, dict):
-                    continue
-                title = item.get("title")
-                if not title and isinstance(item.get("content"), dict):
-                    title = item["content"].get("title")
-                if title:
-                    headlines.append(str(title).strip())
-            info["news_headlines"] = headlines
-        except Exception:
-            pass
-
-        try:
-            cal = t_obj.calendar
-            earnings_dates = None
-            if isinstance(cal, dict):
-                earnings_dates = cal.get("Earnings Date")
-            elif isinstance(cal, pd.DataFrame) and not cal.empty:
-                if "Earnings Date" in cal.index:
-                    earnings_dates = cal.loc["Earnings Date"].dropna().tolist()
-
-            if earnings_dates:
-                next_dt = earnings_dates[0] if isinstance(earnings_dates, (list, tuple)) else earnings_dates
-                if hasattr(next_dt, "date"):
-                    next_date = next_dt.date()
-                elif isinstance(next_dt, str):
-                    next_date = datetime.fromisoformat(next_dt[:10]).date()
-                else:
-                    next_date = None
-
-                if next_date is not None:
-                    days_left = (next_date - today_jst).days
-                    if days_left >= 0:
-                        info["earnings_date"] = str(next_date)
-                        info["earnings_days_left"] = days_left
-                        if days_left <= earnings_alert_days:
-                            info["upcoming_earnings"] = True
-        except Exception:
-            pass
-    except Exception:
-        pass
-
-    return info
-
-
-def build_candidate_data(market: str, fx_rate: float, cfg: dict) -> tuple[list[dict], list[str]]:
-    watchlist = WATCHLIST_JP if market == "JP" else WATCHLIST_US
-    is_jp = (market == "JP")
-    unit_shares = 100 if is_jp else 1
-    effective_fx = 1.0 if is_jp else fx_rate
-
-    jst = timezone(timedelta(hours=9))
-    today_jst = datetime.now(jst).date()
-    cooldown_blocked = get_open_cooldown_codes(today_jst, cfg["cooldown_days"])
-
-    candidates = []
-    skipped_logs = []
-
-    for item in watchlist:
-        ticker = item["code"]
-        name = item["name"]
-
-        if ticker in cooldown_blocked:
-            skipped_logs.append(f"{name}: 直近通知({cooldown_blocked[ticker]})が未決済のためクールダウン中")
-            continue
-
-        try:
-            df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=False)
-            if df is None or df.empty or len(df) < 76:
-                skipped_logs.append(f"{name}: データ不足")
-                continue
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-
-            close_series = df["Close"].dropna()
-            vol_series = df["Volume"].dropna()
-            if len(close_series) < 76 or len(vol_series) < 6:
-                continue
-
-            decimals = 1 if is_jp else 2
-            latest_close = round(float(close_series.iloc[-1]), decimals)
-            prev_close = round(float(close_series.iloc[-2]), decimals)
-            close_5d_ago = round(float(close_series.iloc[-6]), decimals)
-
-            ma5 = round(float(close_series.rolling(5).mean().iloc[-1]), decimals)
-            ma25 = round(float(close_series.rolling(25).mean().iloc[-1]), decimals)
-            ma75 = round(float(close_series.rolling(75).mean().iloc[-1]), decimals)
-
-            vol_latest = int(vol_series.iloc[-1])
-            vol_avg5 = float(vol_series.rolling(5).mean().iloc[-1])
-            vol_ratio_5d = round(vol_latest / vol_avg5, 2) if vol_avg5 > 0 else 0.0
-
-            atr14 = calc_atr14(df)
-            rsi14 = calc_rsi14(close_series)
-            if atr14 is None or latest_close <= 0:
-                continue
-
-            if rsi14 is not None and
+def get_qualitative_info(ticker: str, today_jst, earnings_alert_days: int
