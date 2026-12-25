@@ -1,5 +1,6 @@
 import os
 import csv
+import json
 import math
 import smtplib
 from email.mime.text import MIMEText
@@ -9,19 +10,35 @@ import pandas as pd
 import yfinance as yf
 from google import genai
 
+CONFIG_PATH = os.environ.get("CONFIG_PATH", "config.json")
 HISTORY_CSV = os.environ.get("HISTORY_CSV", "trade_history.csv")
-DEDUP_SAME_DAY_TICKER = os.environ.get("DEDUP_SAME_DAY_TICKER", "1") == "1"
-ONLY_ORDERED = os.environ.get("ONLY_ORDERED", "0") == "1"
 
-CURRENT_CONFIG = {
-    "MAX_RISK_PER_TRADE_JPY": int(float(os.environ.get("MAX_RISK_PER_TRADE_JPY", "10000"))),
-    "MAX_POSITION_AMOUNT_JPY": int(float(os.environ.get("MAX_POSITION_AMOUNT_JPY", "300000"))),
-    "RR_RATIO": float(os.environ.get("RR_RATIO", "1.8")),
-    "ATR_MULTIPLIER": float(os.environ.get("ATR_MULTIPLIER", "1.5")),
-    "RSI_UPPER_LIMIT": float(os.environ.get("RSI_UPPER_LIMIT", "65.0")),
-    "EARNINGS_ALERT_DAYS": int(float(os.environ.get("EARNINGS_ALERT_DAYS", "7"))),
-    "COOLDOWN_DAYS": int(float(os.environ.get("COOLDOWN_DAYS", "3"))),
-}
+
+def load_config() -> dict:
+    cfg = {
+        "risk": {
+            "MAX_RISK_PER_TRADE_JPY": 10000,
+            "MAX_POSITION_AMOUNT_JPY": 300000,
+            "RR_RATIO": 1.8,
+            "ATR_MULTIPLIER": 1.5,
+            "RSI_UPPER_LIMIT": 65.0,
+            "EARNINGS_ALERT_DAYS": 7,
+            "COOLDOWN_DAYS": 3,
+        },
+        "review": {
+            "DEDUP_SAME_DAY_TICKER": True,
+            "ONLY_ORDERED": False,
+        },
+    }
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            cfg["risk"].update(data.get("risk", {}))
+            cfg["review"].update(data.get("review", {}))
+        except Exception as e:
+            print(f"[WARN] config.json 読み込み失敗: {e}")
+    return cfg
 
 
 def _safe_float(val) -> float | None:
@@ -60,7 +77,7 @@ def get_usdjpy_rate() -> float:
     return 150.0
 
 
-def load_history(csv_path: str) -> list[dict]:
+def load_history(csv_path: str, dedup: bool, only_ordered: bool) -> list[dict]:
     if not os.path.exists(csv_path):
         return []
     rows = []
@@ -71,9 +88,9 @@ def load_history(csv_path: str) -> list[dict]:
             date_str = (row.get("通知日") or "").strip()
             code = (row.get("銘柄コード") or "").strip()
             ordered = (row.get("実発注有無") or "").strip()
-            if ONLY_ORDERED and ordered == "":
+            if only_ordered and ordered == "":
                 continue
-            if DEDUP_SAME_DAY_TICKER and date_str and code:
+            if dedup and date_str and code:
                 key = (date_str, code)
                 if key in seen:
                     continue
@@ -91,7 +108,6 @@ def evaluate_rows(rows: list[dict], fx_rate: float) -> dict:
     nan_skipped = 0
     details = []
 
-    # 最新価格キャッシュ
     latest_prices = {}
     unique_codes = sorted({(r.get("銘柄コード") or "").strip() for r in rows if (r.get("銘柄コード") or "").strip()})
     for code in unique_codes:
@@ -139,7 +155,6 @@ def evaluate_rows(rows: list[dict], fx_rate: float) -> dict:
                 nan_skipped += 1
                 status = "データ欠損(除外)"
             else:
-                # 簡易照合（必要に応じて高値・安値照合に拡張可能）
                 if tp is not None and last_px >= tp:
                     pnl_jpy = (tp - entry) * shares * fx
                     is_realized = True
@@ -155,7 +170,6 @@ def evaluate_rows(rows: list[dict], fx_rate: float) -> dict:
                     sl_losses.append(pnl_jpy)
                     status = "損切り(SL)"
                 else:
-                    # 含み損益は参考扱い（累計確定損益には混ぜない）
                     pnl_jpy = (last_px - entry) * shares * fx
                     filled_count += 1
                     unrealized_pnls.append(pnl_jpy)
@@ -192,7 +206,7 @@ def evaluate_rows(rows: list[dict], fx_rate: float) -> dict:
     }
 
 
-def generate_advice(summary: dict) -> str:
+def generate_advice(summary: dict, current_cfg: dict) -> str:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return "（GEMINI_API_KEY未設定のためAI改善提案をスキップ）"
@@ -203,7 +217,7 @@ def generate_advice(summary: dict) -> str:
 以下の集計結果と現行パラメータを踏まえ、過大な利益見積もりやNaN混入に注意しながら、来週のチューニング案を簡潔に3点以内で提示してください。
 
 【現行パラメータ】
-{CURRENT_CONFIG}
+{current_cfg}
 
 【集計サマリー（確定損益と含み損益は分離済み）】
 - 対象シグナル件数: {summary["total_rows"]}件
@@ -234,12 +248,16 @@ def send_gmail(subject: str, body: str) -> None:
 
 
 def main():
+    cfg = load_config()
+    dedup = os.environ.get("DEDUP_SAME_DAY_TICKER", str(cfg["review"].get("DEDUP_SAME_DAY_TICKER", True))).lower() in ("1", "true", "yes")
+    only_ordered = os.environ.get("ONLY_ORDERED", str(cfg["review"].get("ONLY_ORDERED", False))).lower() in ("1", "true", "yes")
+
     jst = timezone(timedelta(hours=9))
     today_str = datetime.now(jst).strftime("%Y-%m-%d")
     fx_rate = get_usdjpy_rate()
-    rows = load_history(HISTORY_CSV)
+    rows = load_history(HISTORY_CSV, dedup=dedup, only_ordered=only_ordered)
     summary = evaluate_rows(rows, fx_rate)
-    advice = generate_advice(summary)
+    advice = generate_advice(summary, cfg["risk"])
 
     lines = [
         "📊 日米株AIトレード 週次振り返り＆改善レポート（確定/含み分離・NaN除外版）",
