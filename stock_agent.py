@@ -1,5 +1,4 @@
 import os
-import sys
 import csv
 import time
 import argparse
@@ -12,17 +11,33 @@ import pandas as pd
 import yfinance as yf
 from google import genai
 
+
+def _env_int(name: str, default: int) -> int:
+    val = os.environ.get(name)
+    if val is None or str(val).strip() == "":
+        return default
+    return int(float(val))
+
+
+def _env_float(name: str, default: float) -> float:
+    val = os.environ.get(name)
+    if val is None or str(val).strip() == "":
+        return default
+    return float(val)
+
+
 # ==========================================
-# 1. 資金・リスク管理ルール（円ベース統一）
+# 1. 資金・リスク管理ルール（環境変数で上書き可能）
 # ==========================================
-MAX_RISK_PER_TRADE_JPY = 10000      # 1トレードあたりの最大許容損失額（円）
-MAX_POSITION_AMOUNT_JPY = 300000    # 1銘柄あたりの最大投資上限額（円）
-RR_RATIO = 2.5                      # 目標リスクリワード比（損切り幅 : 利確幅 = 1 : 2.5）
-ATR_MULTIPLIER = 2.0                # 損切り幅の目安（ATR14 × 倍率）
-RSI_UPPER_LIMIT = 65.0              # RSI上限フィルター（65超の高値圏は除外）
-EARNINGS_ALERT_DAYS = 7             # 決算発表までこの日数以内なら自動除外
-MAX_CANDIDATES = 3                  # 1回の通知で抽出する最大銘柄数
-HISTORY_CSV = "trade_history.csv"
+MAX_RISK_PER_TRADE_JPY = _env_int("MAX_RISK_PER_TRADE_JPY", 10000)      # 1トレードあたりの最大許容損失額（円）
+MAX_POSITION_AMOUNT_JPY = _env_int("MAX_POSITION_AMOUNT_JPY", 300000)    # 1銘柄あたりの最大投資上限額（円）
+RR_RATIO = _env_float("RR_RATIO", 1.8)                                   # 目標リスクリワード比（短期回転向けに1.8）
+ATR_MULTIPLIER = _env_float("ATR_MULTIPLIER", 1.5)                       # 損切り幅の目安（ATR14 × 倍率）
+RSI_UPPER_LIMIT = _env_float("RSI_UPPER_LIMIT", 65.0)                    # RSI上限フィルター（65超の高値圏は除外）
+EARNINGS_ALERT_DAYS = _env_int("EARNINGS_ALERT_DAYS", 7)                 # 決算発表までこの日数以内なら自動除外
+COOLDOWN_DAYS = _env_int("COOLDOWN_DAYS", 3)                             # 未決済のまま再通知を抑止する日数（0で無効）
+MAX_CANDIDATES = _env_int("MAX_CANDIDATES", 3)                           # 1回の通知で抽出する最大銘柄数
+HISTORY_CSV = os.environ.get("HISTORY_CSV", "trade_history.csv")
 
 # ==========================================
 # 2. 監視リスト（国内30銘柄 ＋ 米国20銘柄 = 計50銘柄）
@@ -130,7 +145,39 @@ def calc_rsi14(close: pd.Series) -> float | None:
     return round(float(100 - (100 / (1 + rs))), 1)
 
 
-def get_qualitative_info(ticker: str, today_jst) -> dict:
+def get_open_cooldown_codes(today_jst, cooldown_days: int) -> dict[str, str]:
+    """直近cooldown_days日以内に通知され、かつ実績損益が未入力の銘柄コードを返す"""
+    if cooldown_days <= 0 or not os.path.exists(HISTORY_CSV):
+        return {}
+
+    cutoff = today_jst - timedelta(days=cooldown_days)
+    blocked = {}
+
+    try:
+        with open(HISTORY_CSV, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                code = (row.get("銘柄コード") or "").strip()
+                date_str = (row.get("通知日") or "").strip()
+                pnl = (row.get("実績損益") or "").strip()
+                if not code or not date_str:
+                    continue
+                # 実績損益が入力済み＝決済済みとみなして再通知を許可
+                if pnl != "":
+                    continue
+                try:
+                    row_date = datetime.fromisoformat(date_str[:10]).date()
+                except ValueError:
+                    continue
+                if cutoff <= row_date <= today_jst:
+                    blocked[code] = date_str
+    except Exception as e:
+        print(f"[WARN] クールダウン履歴の読み込みに失敗: {e}")
+
+    return blocked
+
+
+def get_qualitative_info(ticker: str, today_jst, earnings_alert_days: int) -> dict:
     """yfinanceから直近ニュース見出しと次回決算予定日を取得する"""
     info = {
         "news_headlines": [],
@@ -141,7 +188,6 @@ def get_qualitative_info(ticker: str, today_jst) -> dict:
     try:
         t_obj = yf.Ticker(ticker)
 
-        # 1. 直近ニュース見出し（最大5件）
         try:
             raw_news = t_obj.news or []
             headlines = []
@@ -157,7 +203,6 @@ def get_qualitative_info(ticker: str, today_jst) -> dict:
         except Exception:
             pass
 
-        # 2. 次回決算予定日
         try:
             cal = t_obj.calendar
             earnings_dates = None
@@ -181,7 +226,7 @@ def get_qualitative_info(ticker: str, today_jst) -> dict:
                     if days_left >= 0:
                         info["earnings_date"] = str(next_date)
                         info["earnings_days_left"] = days_left
-                        if days_left <= EARNINGS_ALERT_DAYS:
+                        if days_left <= earnings_alert_days:
                             info["upcoming_earnings"] = True
         except Exception:
             pass
@@ -191,7 +236,7 @@ def get_qualitative_info(ticker: str, today_jst) -> dict:
     return info
 
 
-def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[str]]:
+def build_candidate_data(market: str, fx_rate: float, cfg: dict) -> tuple[list[dict], list[str]]:
     watchlist = WATCHLIST_JP if market == "JP" else WATCHLIST_US
     is_jp = (market == "JP")
     unit_shares = 100 if is_jp else 1
@@ -199,6 +244,7 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
 
     jst = timezone(timedelta(hours=9))
     today_jst = datetime.now(jst).date()
+    cooldown_blocked = get_open_cooldown_codes(today_jst, cfg["cooldown_days"])
 
     candidates = []
     skipped_logs = []
@@ -206,6 +252,11 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
     for item in watchlist:
         ticker = item["code"]
         name = item["name"]
+
+        if ticker in cooldown_blocked:
+            skipped_logs.append(f"{name}: 直近通知({cooldown_blocked[ticker]})が未決済のためクールダウン中")
+            continue
+
         try:
             df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=False)
             if df is None or df.empty or len(df) < 76:
@@ -237,13 +288,11 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
             if atr14 is None or latest_close <= 0:
                 continue
 
-            # RSI上限フィルター（買われすぎ圏の除外）
-            if rsi14 is not None and rsi14 > RSI_UPPER_LIMIT:
-                skipped_logs.append(f"{name}: RSI({rsi14})が上限({RSI_UPPER_LIMIT})超過")
+            if rsi14 is not None and rsi14 > cfg["rsi_upper_limit"]:
+                skipped_logs.append(f"{name}: RSI({rsi14})が上限({cfg['rsi_upper_limit']})超過")
                 continue
 
-            # 定性情報取得＆決算7日以内の自動除外
-            qual = get_qualitative_info(ticker, today_jst)
+            qual = get_qualitative_info(ticker, today_jst, cfg["earnings_alert_days"])
             if qual["upcoming_earnings"]:
                 skipped_logs.append(
                     f"{name}: 決算発表が{qual['earnings_days_left']}日後({qual['earnings_date']})のため自動除外"
@@ -252,31 +301,30 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
 
             if is_jp:
                 entry_price = float(math.floor(latest_close))
-                risk_per_share = float(max(1, math.ceil(atr14 * ATR_MULTIPLIER)))
+                risk_per_share = float(max(1, math.ceil(atr14 * cfg["atr_multiplier"])))
                 stop_price = float(max(1, entry_price - risk_per_share))
                 actual_risk_per_share = entry_price - stop_price
-                reward_per_share = float(round(actual_risk_per_share * RR_RATIO))
+                reward_per_share = float(round(actual_risk_per_share * cfg["rr_ratio"]))
                 take_profit_price = entry_price + reward_per_share
             else:
                 entry_price = round(latest_close, 2)
-                risk_per_share = round(max(0.05, atr14 * ATR_MULTIPLIER), 2)
+                risk_per_share = round(max(0.05, atr14 * cfg["atr_multiplier"]), 2)
                 stop_price = round(max(0.05, entry_price - risk_per_share), 2)
                 actual_risk_per_share = round(entry_price - stop_price, 2)
-                reward_per_share = round(actual_risk_per_share * RR_RATIO, 2)
+                reward_per_share = round(actual_risk_per_share * cfg["rr_ratio"], 2)
                 take_profit_price = round(entry_price + reward_per_share, 2)
 
             if actual_risk_per_share <= 0:
                 continue
 
-            # 円換算で許容損失10,000円・投資上限300,000円に収まる株数を算出
             risk_per_share_jpy = actual_risk_per_share * effective_fx
             price_per_share_jpy = entry_price * effective_fx
 
-            raw_shares = MAX_RISK_PER_TRADE_JPY / risk_per_share_jpy
+            raw_shares = cfg["max_risk_jpy"] / risk_per_share_jpy
             shares = math.floor(raw_shares / unit_shares) * unit_shares
 
-            if shares * price_per_share_jpy > MAX_POSITION_AMOUNT_JPY:
-                shares = math.floor((MAX_POSITION_AMOUNT_JPY / price_per_share_jpy) / unit_shares) * unit_shares
+            if shares * price_per_share_jpy > cfg["max_pos_jpy"]:
+                shares = math.floor((cfg["max_pos_jpy"] / price_per_share_jpy) / unit_shares) * unit_shares
 
             if shares < unit_shares:
                 min_unit_risk_jpy = round(risk_per_share_jpy * unit_shares)
@@ -305,7 +353,7 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
                 score += 2
             if ma25 > ma75:
                 score += 1
-            if 45 <= (rsi14 or 50) <= RSI_UPPER_LIMIT:
+            if 45 <= (rsi14 or 50) <= cfg["rsi_upper_limit"]:
                 score += 2
             if vol_ratio_5d >= 1.1:
                 score += 1
@@ -349,7 +397,6 @@ def build_candidate_data(market: str, fx_rate: float) -> tuple[list[dict], list[
 
 
 def save_candidates_to_csv(selected: list[dict], date_str: str) -> None:
-    """日次の抽出候補を日本語ヘッダー付きCSVに追記保存する（想定損益は円換算で統一記録）"""
     file_exists = os.path.exists(HISTORY_CSV)
     fieldnames = [
         "通知日", "銘柄コード", "銘柄名", "推奨株数", "新規指値",
@@ -391,7 +438,7 @@ def save_candidates_to_csv(selected: list[dict], date_str: str) -> None:
             })
 
 
-def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skipped_logs: list[str], today_str: str, market: str, fx_rate: float) -> str:
+def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skipped_logs: list[str], today_str: str, market: str, fx_rate: float, cfg: dict) -> str:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("環境変数 GEMINI_API_KEY が設定されていません。")
@@ -405,20 +452,20 @@ def analyze_with_gemini(top_candidates: list[dict], total_in_budget: int, skippe
     prompt = f"""
 あなたはスイングトレード向けの「定量＋定性分析・注文設計アシスタント」です。
 対象市場：{market_label}
-以下のPython計算済み上位候補データ（最大{MAX_CANDIDATES}銘柄・決算{EARNINGS_ALERT_DAYS}日以内およびRSI>{RSI_UPPER_LIMIT}は除外済み）について、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
+以下のPython計算済み上位候補データ（最大{cfg["max_candidates"]}銘柄・決算{cfg["earnings_alert_days"]}日以内・RSI>{cfg["rsi_upper_limit"]}・直近{cfg["cooldown_days"]}日未決済は除外済み）について、スマホからIFDOCO注文を入力しやすい定型メール本文を作成してください。
 
 【厳守ルール】
 1. 数値（株価・株数・利確・損切り・想定損益・各指標値）は提供データの値をそのまま使い、勝手に再計算・改変しないこと。
 2. 通貨単位は、株価・指値・TP・SL・MA・ATRは「{unit_str}」、必要資金・想定利益・想定損失は「円（円換算済み）」として記載すること。
 3. 候補が0件の場合は「本日は資金管理・テクニカル・定性条件に合致する候補なし（見送り）」と出力すること。
-4. 各銘柄について、テクニカル指標だけでなく提供された次回決算予定日（earnings_date）および直近ニュース見出し（news_headlines）を必ず記載すること。空または取得不可の場合は「取得なし」とそのまま明記し、絶対に省略しないこと。
+4. 各銘柄について、次回決算予定日（earnings_date）および直近ニュース見出し（news_headlines）を必ず記載すること。空または取得不可の場合は「取得なし」と明記し、省略しないこと。
 5. 明確な悪材料（不祥事・下方修正・公募増資等）がある場合は見送り注意を促すこと。
-6. 投資助言ではなく、事前定義ルール（許容損失{MAX_RISK_PER_TRADE_JPY:,}円・投資上限{MAX_POSITION_AMOUNT_JPY:,}円・ATR倍率{ATR_MULTIPLIER}・RR比1:{RR_RATIO}・RSI上限{RSI_UPPER_LIMIT}・決算{EARNINGS_ALERT_DAYS}日以内除外）に基づく機械的スクリーニング結果であることを末尾に明記すること。
+6. 投資助言ではなく、事前定義ルール（許容損失{cfg["max_risk_jpy"]:,}円・投資上限{cfg["max_pos_jpy"]:,}円・ATR倍率{cfg["atr_multiplier"]}・RR比1:{cfg["rr_ratio"]}・RSI上限{cfg["rsi_upper_limit"]}・決算{cfg["earnings_alert_days"]}日以内除外・クールダウン{cfg["cooldown_days"]}日）に基づく機械的スクリーニング結果であることを末尾に明記すること。
 
 【抽出済み上位候補データ（定性情報含む）】
 {top_candidates}
 
-【除外された銘柄ログ（資金枠・RSI上限・決算近接など）】
+【除外された銘柄ログ】
 {skipped_logs}
 
 【出力フォーマット】
@@ -482,20 +529,38 @@ def send_gmail(subject: str, body: str) -> None:
 def main():
     parser = argparse.ArgumentParser(description="日米スイングトレード候補通知エージェント")
     parser.add_argument("--market", choices=["JP", "US"], default="JP", help="対象市場 (JP または US)")
+    parser.add_argument("--rr-ratio", type=float, default=RR_RATIO, help="目標リスクリワード比")
+    parser.add_argument("--atr-multiplier", type=float, default=ATR_MULTIPLIER, help="ATR倍率")
+    parser.add_argument("--rsi-upper", type=float, default=RSI_UPPER_LIMIT, help="RSI上限フィルター")
+    parser.add_argument("--earnings-days", type=int, default=EARNINGS_ALERT_DAYS, help="決算前除外日数")
+    parser.add_argument("--cooldown-days", type=int, default=COOLDOWN_DAYS, help="未決済クールダウン日数")
+    parser.add_argument("--max-risk-jpy", type=int, default=MAX_RISK_PER_TRADE_JPY, help="許容損失額(円)")
+    parser.add_argument("--max-pos-jpy", type=int, default=MAX_POSITION_AMOUNT_JPY, help="投資上限額(円)")
+    parser.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES, help="抽出最大銘柄数")
     args = parser.parse_args()
-    market = args.market
+
+    cfg = {
+        "rr_ratio": args.rr_ratio,
+        "atr_multiplier": args.atr_multiplier,
+        "rsi_upper_limit": args.rsi_upper,
+        "earnings_alert_days": args.earnings_days,
+        "cooldown_days": args.cooldown_days,
+        "max_risk_jpy": args.max_risk_jpy,
+        "max_pos_jpy": args.max_pos_jpy,
+        "max_candidates": args.max_candidates,
+    }
 
     jst = timezone(timedelta(hours=9))
     today_str = datetime.now(jst).strftime("%Y-%m-%d")
 
-    fx_rate = 1.0 if market == "JP" else get_usdjpy_rate()
-    candidates, skipped_logs = build_candidate_data(market=market, fx_rate=fx_rate)
-    top_candidates = candidates[:MAX_CANDIDATES]
+    fx_rate = 1.0 if args.market == "JP" else get_usdjpy_rate()
+    candidates, skipped_logs = build_candidate_data(market=args.market, fx_rate=fx_rate, cfg=cfg)
+    top_candidates = candidates[:cfg["max_candidates"]]
 
     save_candidates_to_csv(top_candidates, today_str)
-    report = analyze_with_gemini(top_candidates, len(candidates), skipped_logs, today_str, market, fx_rate)
+    report = analyze_with_gemini(top_candidates, len(candidates), skipped_logs, today_str, args.market, fx_rate, cfg)
 
-    market_tag = "日本株30" if market == "JP" else "米国株20"
+    market_tag = "日本株30" if args.market == "JP" else "米国株20"
     print("=== 生成された通知内容 ===")
     print(report)
     send_gmail(subject=f"【AI株通知・{market_tag}】{today_str} IFDOCO注文候補", body=report)
