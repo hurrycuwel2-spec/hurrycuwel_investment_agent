@@ -1,0 +1,132 @@
+name: Stock Agent Notify
+
+on:
+  schedule:
+    # 日本株：平日 17:00 JST (08:00 UTC)
+    - cron: "0 8 * * 1-5"
+    # 米国株：平日 07:30 JST (22:30 UTC 前日)
+    - cron: "30 22 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "対象市場 (JP または US)"
+        required: true
+        default: "JP"
+        type: choice
+        options:
+          - JP
+          - US
+      rr_ratio:
+        description: "目標リスクリワード比 (例: 1.8)"
+        required: false
+        default: "1.8"
+        type: string
+      atr_multiplier:
+        description: "ATR倍率 (例: 1.5)"
+        required: false
+        default: "1.5"
+        type: string
+      rsi_upper:
+        description: "RSI上限フィルター (例: 65.0)"
+        required: false
+        default: "65.0"
+        type: string
+      earnings_days:
+        description: "決算前除外日数 (例: 7)"
+        required: false
+        default: "7"
+        type: string
+      cooldown_days:
+        description: "未決済クールダウン日数 (例: 3, 0で無効)"
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  MAX_RISK_PER_TRADE_JPY: "10000"
+  MAX_POSITION_AMOUNT_JPY: "300000"
+  RR_RATIO: "1.8"
+  ATR_MULTIPLIER: "1.5"
+  RSI_UPPER_LIMIT: "65.0"
+  EARNINGS_ALERT_DAYS: "7"
+  COOLDOWN_DAYS: "3"
+  MAX_CANDIDATES: "3"
+  HISTORY_CSV: "trade_history.csv"
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas yfinance google-genai
+
+      - name: Determine market and parameters
+        id: params
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MARKET="${{ inputs.market }}"
+            RR_RATIO="${{ inputs.rr_ratio }}"
+            ATR_MULTIPLIER="${{ inputs.atr_multiplier }}"
+            RSI_UPPER="${{ inputs.rsi_upper }}"
+            EARNINGS_DAYS="${{ inputs.earnings_days }}"
+            COOLDOWN_DAYS="${{ inputs.cooldown_days }}"
+          else
+            if [ "${{ github.event.schedule }}" = "0 8 * * 1-5" ]; then
+              MARKET="JP"
+            else
+              MARKET="US"
+            fi
+            RR_RATIO="${RR_RATIO}"
+            ATR_MULTIPLIER="${ATR_MULTIPLIER}"
+            RSI_UPPER="${RSI_UPPER_LIMIT}"
+            EARNINGS_DAYS="${EARNINGS_ALERT_DAYS}"
+            COOLDOWN_DAYS="${COOLDOWN_DAYS}"
+          fi
+
+          echo "market=${MARKET}" >> "$GITHUB_OUTPUT"
+          echo "rr_ratio=${RR_RATIO}" >> "$GITHUB_OUTPUT"
+          echo "atr_multiplier=${ATR_MULTIPLIER}" >> "$GITHUB_OUTPUT"
+          echo "rsi_upper=${RSI_UPPER}" >> "$GITHUB_OUTPUT"
+          echo "earnings_days=${EARNINGS_DAYS}" >> "$GITHUB_OUTPUT"
+          echo "cooldown_days=${COOLDOWN_DAYS}" >> "$GITHUB_OUTPUT"
+
+      - name: Run stock_agent.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_RECIPIENT: ${{ secrets.GMAIL_RECIPIENT }}
+        run: |
+          python stock_agent.py \
+            --market "${{ steps.params.outputs.market }}" \
+            --rr-ratio "${{ steps.params.outputs.rr_ratio }}" \
+            --atr-multiplier "${{ steps.params.outputs.atr_multiplier }}" \
+            --rsi-upper "${{ steps.params.outputs.rsi_upper }}" \
+            --earnings-days "${{ steps.params.outputs.earnings_days }}" \
+            --cooldown-days "${{ steps.params.outputs.cooldown_days }}"
+
+      - name: Commit and push updated trade_history.csv
+        run: |
+          if git diff --quiet -- "${HISTORY_CSV}"; then
+            echo "No changes in ${HISTORY_CSV}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${HISTORY_CSV}"
+          git commit -m "chore: update trade_history.csv (${{ steps.params.outputs.market }})"
+          git pull --rebase --autostash origin main
+          git push
