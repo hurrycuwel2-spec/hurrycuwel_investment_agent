@@ -46,14 +46,7 @@ permissions:
   contents: write
 
 env:
-  MAX_RISK_PER_TRADE_JPY: "10000"
-  MAX_POSITION_AMOUNT_JPY: "300000"
-  RR_RATIO: "1.8"
-  ATR_MULTIPLIER: "1.5"
-  RSI_UPPER_LIMIT: "65.0"
-  EARNINGS_ALERT_DAYS: "7"
-  COOLDOWN_DAYS: "3"
-  MAX_CANDIDATES: "3"
+  CONFIG_PATH: "config.json"
   HISTORY_CSV: "trade_history.csv"
 
 jobs:
@@ -89,11 +82,11 @@ jobs:
             else
               MARKET="US"
             fi
-            RR_RATIO="${RR_RATIO}"
-            ATR_MULTIPLIER="${ATR_MULTIPLIER}"
-            RSI_UPPER="${RSI_UPPER_LIMIT}"
-            EARNINGS_DAYS="${EARNINGS_ALERT_DAYS}"
-            COOLDOWN_DAYS="${COOLDOWN_DAYS}"
+            RR_RATIO=""
+            ATR_MULTIPLIER=""
+            RSI_UPPER=""
+            EARNINGS_DAYS=""
+            COOLDOWN_DAYS=""
           fi
 
           echo "market=${MARKET}" >> "$GITHUB_OUTPUT"
@@ -110,13 +103,13 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_RECIPIENT: ${{ secrets.GMAIL_RECIPIENT }}
         run: |
-          python stock_agent.py \
-            --market "${{ steps.params.outputs.market }}" \
-            --rr-ratio "${{ steps.params.outputs.rr_ratio }}" \
-            --atr-multiplier "${{ steps.params.outputs.atr_multiplier }}" \
-            --rsi-upper "${{ steps.params.outputs.rsi_upper }}" \
-            --earnings-days "${{ steps.params.outputs.earnings_days }}" \
-            --cooldown-days "${{ steps.params.outputs.cooldown_days }}"
+          ARGS=(--market "${{ steps.params.outputs.market }}")
+          [ -n "${{ steps.params.outputs.rr_ratio }}" ] && ARGS+=(--rr-ratio "${{ steps.params.outputs.rr_ratio }}")
+          [ -n "${{ steps.params.outputs.atr_multiplier }}" ] && ARGS+=(--atr-multiplier "${{ steps.params.outputs.atr_multiplier }}")
+          [ -n "${{ steps.params.outputs.rsi_upper }}" ] && ARGS+=(--rsi-upper "${{ steps.params.outputs.rsi_upper }}")
+          [ -n "${{ steps.params.outputs.earnings_days }}" ] && ARGS+=(--earnings-days "${{ steps.params.outputs.earnings_days }}")
+          [ -n "${{ steps.params.outputs.cooldown_days }}" ] && ARGS+=(--cooldown-days "${{ steps.params.outputs.cooldown_days }}")
+          python stock_agent.py "${ARGS[@]}"
 
       - name: Commit and push updated trade_history.csv
         run: |
